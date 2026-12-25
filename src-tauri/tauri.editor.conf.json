@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "慧梦剪辑",
+  "identifier": "com.ruoshui.huimeng.editor",
+  "bundle": {
+    "targets": ["app"],
+    "createUpdaterArtifacts": false,
+    "macOS": { "files": null }
+  }
+}

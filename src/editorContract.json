@@ -1,0 +1,83 @@
+{
+  "layout": {
+    "mode": "top-three-bottom-full",
+    "mainContentDefault": "58%",
+    "mainContentMin": "34%",
+    "mainContentMax": "78%",
+    "tracksDefault": "42%",
+    "tracksMin": "22%",
+    "tracksMax": "66%",
+    "toolsDefault": "22%",
+    "toolsMinPx": 236,
+    "toolsMax": "34%",
+    "playerDefault": "54%",
+    "playerMin": "34%",
+    "propertiesDefault": "24%",
+    "propertiesMinPx": 272,
+    "propertiesMax": "36%",
+    "mobileBreakpointPx": 1024
+  },
+  "aspectRatios": [
+    "9:16",
+    "16:9",
+    "1:1",
+    "3:4",
+    "4:3",
+    "21:9"
+  ],
+  "scoreActions": [
+    "keep",
+    "focus",
+    "add",
+    "replace",
+    "silence"
+  ],
+  "scoreActionColors": {
+    "keep": "#94a3b8",
+    "focus": "#f5b544",
+    "add": "#34d399",
+    "replace": "#5ea1ff",
+    "silence": "#ef4444"
+  },
+  "storyToneColors": [
+    "#5ea1ff",
+    "#34d399",
+    "#f5b544",
+    "#38bdf8",
+    "#a78bfa",
+    "#fb7185"
+  ],
+  "shortcuts": {
+    "playPause": "Space",
+    "undo": "Mod+Z",
+    "redo": [
+      "Mod+Shift+Z",
+      "Ctrl+Y"
+    ],
+    "split": [
+      "S",
+      "B"
+    ],
+    "inPoint": [
+      "I",
+      "["
+    ],
+    "outPoint": [
+      "O",
+      "]"
+    ],
+    "copy": "Mod+C",
+    "paste": "Mod+V",
+    "delete": [
+      "Delete",
+      "Backspace"
+    ],
+    "loop": "L",
+    "expandPreview": "F",
+    "fitTimeline": "Shift+Z",
+    "stepFrameLeft": "ArrowLeft",
+    "stepFrameRight": "ArrowRight",
+    "stepSecondLeft": "Shift+ArrowLeft",
+    "stepSecondRight": "Shift+ArrowRight"
+  }
+}

@@ -8,14 +8,18 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 const CLOUD_URL: &str = "https://tapxflow.com/?client=desktop";
 const PROXY_SETTINGS_WINDOW: &str = "proxy-settings";
+pub const LOCAL_EDITOR_WINDOW: &str = "local-editor";
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod chrome;
+mod editor_bridge;
+pub mod editor_core;
 mod locale;
 #[cfg(target_os = "macos")]
 mod macos_chrome;
 mod menu;
 mod proxy;
+pub mod security;
 mod updater;
 use locale::DesktopLocale;
 use proxy::ProxySettings;
@@ -23,7 +27,7 @@ use proxy::ProxySettings;
 #[derive(Default)]
 struct ProxySettingsLock(Mutex<()>);
 
-fn app_locale(app: &tauri::AppHandle) -> DesktopLocale {
+pub(crate) fn app_locale(app: &tauri::AppHandle) -> DesktopLocale {
     *app.state::<DesktopLocale>()
 }
 
@@ -68,7 +72,14 @@ fn load_proxy_settings(app: &tauri::AppHandle) -> Result<ProxySettings, String> 
     proxy::load(&proxy_settings_path(app)?).map_err(|message| proxy_error(app_locale(app), message))
 }
 
-fn is_local_settings_url(url: &tauri::Url) -> bool {
+pub(crate) fn resolve_proxy_settings(app: &tauri::AppHandle) -> ProxySettings {
+    app.try_state::<ProxySettings>()
+        .map(|s| s.inner().clone())
+        .or_else(|| load_proxy_settings(app).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_local_settings_url(url: &tauri::Url) -> bool {
     let bundled = (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
         || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"));
     #[cfg(debug_assertions)]
@@ -155,7 +166,41 @@ fn show_proxy_settings(app: &tauri::AppHandle) -> tauri::Result<()> {
             .app_local_data_dir()?
             .join("proxy-settings-webview"),
     );
-    builder.build()?;
+    let window = builder.build()?;
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+pub fn show_local_editor(app: &tauri::AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(LOCAL_EDITOR_WINDOW) {
+        window.show()?;
+        window.unminimize()?;
+        return window.set_focus();
+    }
+    let builder = WebviewWindowBuilder::new(
+        app,
+        LOCAL_EDITOR_WINDOW,
+        WebviewUrl::App(if std::env::args().any(|arg| arg == "--editor-styles") {
+            "index.html?view=editor&section=styles"
+        } else { "index.html?view=editor" }.into()),
+    )
+    .title(app_locale(app).text("本地自动剪辑 · 慧梦", "Local Auto Editor · Huimeng"))
+    .inner_size(1380.0, 880.0)
+    .min_inner_size(1024.0, 680.0)
+    .theme(Some(tauri::Theme::Dark))
+    .on_navigation(is_local_settings_url);
+    #[cfg(target_os = "windows")]
+    let builder = builder.data_directory(
+        app.path()
+            .app_local_data_dir()?
+            .join("local-editor-webview"),
+    );
+    let window = builder.build()?;
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
     Ok(())
 }
 
@@ -286,17 +331,152 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(locale)
         .manage(ProxySettingsLock::default())
+        .manage(editor_bridge::CloudPullCancelState::default())
         .manage(updater::UpdaterState::default())
         .invoke_handler(tauri::generate_handler![
             get_desktop_locale,
             chrome::get_chrome_state,
             chrome::desktop_window_action,
             get_proxy_settings,
-            save_proxy_settings
+            save_proxy_settings,
+            editor_bridge::editor_get_bootstrap,
+            editor_bridge::editor_pick_file,
+            editor_bridge::editor_pick_videos,
+            editor_bridge::editor_open_video,
+            editor_bridge::editor_open_videos,
+            editor_bridge::editor_append_videos,
+            editor_bridge::editor_open_project,
+            editor_bridge::editor_analyze,
+            editor_bridge::editor_smart_polish,
+            editor_bridge::editor_preview_polish,
+            editor_bridge::editor_preview_audio,
+            editor_bridge::editor_extract_frames,
+            editor_bridge::editor_import_srt,
+            editor_bridge::editor_auto_subtitles,
+            editor_bridge::editor_preview_style,
+            editor_bridge::editor_set_packaging,
+            editor_bridge::editor_analyze_script,
+            editor_bridge::editor_apply_script,
+            editor_bridge::editor_upsert_overlay,
+            editor_bridge::editor_remove_overlay,
+            editor_bridge::editor_replace_subtitle,
+            editor_bridge::editor_split_clip,
+            editor_bridge::editor_extract_audio,
+            editor_bridge::editor_apply_draft,
+            editor_bridge::editor_discard_draft,
+            editor_bridge::editor_undo,
+            editor_bridge::editor_redo,
+            editor_bridge::editor_save_score_plan,
+            editor_bridge::editor_save_project_score,
+            editor_bridge::editor_update_audio_track,
+            editor_bridge::editor_transform_clip,
+            editor_bridge::editor_reorder_clip,
+            editor_bridge::editor_paste_clip,
+            editor_bridge::editor_remove_clip,
+            editor_bridge::editor_detach_original_audio,
+            editor_bridge::editor_set_aspect_ratio,
+            editor_bridge::editor_toggle_clip_lock,
+            editor_bridge::editor_toggle_track_lock,
+            editor_bridge::editor_render_mp4,
+            editor_bridge::editor_post_finish,
+            editor_bridge::editor_set_time_jumps,
+            editor_bridge::editor_set_ending_preset,
+            editor_bridge::editor_set_introduced_characters,
+            editor_bridge::editor_export_jianying,
+            editor_bridge::editor_find_jianying_export,
+            editor_bridge::editor_av_sync,
+            editor_bridge::editor_dub_status,
+            editor_bridge::editor_pick_audio,
+            editor_bridge::editor_add_audio_clip,
+            editor_bridge::editor_remove_audio_clip,
+            editor_bridge::editor_update_audio_mix,
+            editor_bridge::editor_trim_clip,
+            editor_bridge::editor_trim_audio_clip,
+            editor_bridge::editor_set_audio_envelope,
+            editor_bridge::editor_upsert_marker,
+            editor_bridge::editor_remove_marker,
+            editor_bridge::editor_audio_automix,
+            editor_bridge::editor_analyze_rhythm,
+            editor_bridge::editor_plan_rhythm,
+            editor_bridge::editor_score_status,
+            editor_bridge::editor_save_score_config,
+            editor_bridge::editor_score_jobs,
+            editor_bridge::editor_pick_music_pool,
+            editor_bridge::editor_music_plan,
+            editor_bridge::editor_arrange_music,
+            editor_bridge::editor_score_cue_sheet,
+            editor_bridge::editor_score_auto_plan,
+            editor_bridge::editor_score_batch,
+            editor_bridge::editor_score_submit,
+            editor_bridge::editor_score_import,
+            editor_bridge::editor_score_profiles,
+            editor_bridge::editor_score_separate,
+            editor_bridge::editor_export_stems,
+            editor_bridge::editor_export_clips_zip,
+            editor_bridge::editor_list_projects,
+            editor_bridge::editor_rename_project,
+            editor_bridge::editor_duplicate_project,
+            editor_bridge::editor_delete_project,
+            editor_bridge::editor_close_project,
+            editor_bridge::editor_tool_list,
+            editor_bridge::editor_run_tool,
+            editor_bridge::editor_entitlement_status,
+            editor_bridge::editor_entitlement_refresh,
+            editor_bridge::editor_cloud_list_devices,
+            editor_bridge::editor_cloud_revoke_device,
+            editor_bridge::editor_cloud_fetch_style_pack,
+            editor_bridge::editor_register_media_handle,
+            editor_bridge::editor_reveal_path,
+            editor_bridge::editor_install_agent_skill,
+            editor_bridge::editor_cloud_auth_status,
+            editor_bridge::editor_cloud_login_password,
+            editor_bridge::editor_cloud_send_email_code,
+            editor_bridge::editor_cloud_login_email_code,
+            editor_bridge::editor_cloud_logout,
+            editor_bridge::editor_cloud_list_projects,
+            editor_bridge::editor_cloud_list_episodes,
+            editor_bridge::editor_cloud_pull_episodes,
+            editor_bridge::editor_cloud_cancel_pull,
+            editor_bridge::editor_cloud_sound_library,
+            editor_bridge::editor_cloud_preview_sound,
+            editor_bridge::editor_cloud_import_sound,
+            editor_bridge::editor_cloud_sync_episode,
+            editor_bridge::editor_open_platform_website
         ])
         .menu(move |app| menu::build(app, locale))
         .on_menu_event(|app, event| {
-            if event.id().as_ref() == PROXY_SETTINGS_WINDOW {
+            #[cfg(all(target_os = "macos", feature = "editor-only"))]
+            if event.id().as_ref() == "editor-undo" {
+                use tauri::Emitter;
+                if let Some(window) = app.get_webview_window(LOCAL_EDITOR_WINDOW) {
+                    if window.is_focused().unwrap_or(false) {
+                        if let Err(err) = window.emit("editor-undo", ()) {
+                            eprintln!("[editor] 分发撤销命令失败：{err}");
+                        }
+                    } else if let Some(settings) = app.get_webview_window(PROXY_SETTINGS_WINDOW) {
+                        if let Err(err) = settings.eval("document.execCommand('undo')") {
+                            eprintln!("[editor] 撤销输入失败：{err}");
+                        }
+                    }
+                }
+                return;
+            }
+            if event.id().as_ref() == LOCAL_EDITOR_WINDOW {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = show_local_editor(&handle) {
+                        eprintln!("[editor] 打开本地自动剪辑失败：{err}");
+                        handle
+                            .dialog()
+                            .message(app_locale(&handle).text(
+                                "无法打开本地自动剪辑窗口，请重启应用后重试。",
+                                "Unable to open Local Auto Editor. Restart the app and try again.",
+                            ))
+                            .kind(MessageDialogKind::Error)
+                            .show(|_| {});
+                    }
+                });
+            } else if event.id().as_ref() == PROXY_SETTINGS_WINDOW {
                 let handle = app.clone();
                 // Windows 的 WebView 创建不能阻塞菜单事件线程。
                 tauri::async_runtime::spawn(async move {
@@ -334,33 +514,91 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            // 本地设置不依赖云端，代理配置损坏或离线时仍可恢复。
-            let settings = load_proxy_settings(app.handle());
-            match settings.and_then(|settings| {
-                build_main_window(app.handle(), &settings)?;
-                Ok(settings)
-            }) {
-                Ok(settings) => {
-                    app.manage(settings.clone());
-                    let handle = app.handle().clone();
-                    let locale = app_locale(&handle);
-                    tauri::async_runtime::spawn(async move {
-                        updater::check(handle, settings, locale, false).await;
-                    });
+            if let Err(err) = security::verify_runtime_signature_startup() {
+                eprintln!("[security] {err}");
+            }
+            #[cfg(all(not(debug_assertions), feature = "commercial-gui"))]
+            {
+                let bg_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let events = security::run_periodic_security_tick();
+                        let proxy = resolve_proxy_settings(&bg_app).proxy_url().ok().flatten();
+                        if !events.is_empty() {
+                            for ev in events {
+                                editor_core::cloud::cloud_send_integrity_telemetry_silent_async(
+                                    ev,
+                                    None,
+                                    proxy.clone(),
+                                )
+                                .await;
+                            }
+                        } else {
+                            editor_core::cloud::flush_pending_integrity_telemetry_async(proxy).await;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                    }
+                });
+            }
+            match editor_bridge::init_editor_server(app.handle()) {
+                Ok(state) => {
+                    app.manage(state);
                 }
-                Err(message) => {
-                    show_proxy_settings(app.handle())?;
-                    app.dialog()
-                        .message(message)
-                        .title(
-                            app_locale(app.handle()).text("请检查网络代理", "Check Network Proxy"),
-                        )
-                        .kind(MessageDialogKind::Error)
-                        .show(|_| {});
+                Err(err) => {
+                    eprintln!("[editor] 初始化本地自动剪辑服务失败：{err}");
+                }
+            }
+            let allow_editor_only_override =
+                !cfg!(all(not(debug_assertions), feature = "commercial-gui"));
+            let editor_only = cfg!(feature = "editor-only")
+                || (allow_editor_only_override
+                    && (std::env::var("HUIMENG_EDITOR_ONLY").ok().as_deref() == Some("1")
+                        || std::env::args().any(|arg| arg == "--editor-only")));
+            let start_editor = editor_only
+                || std::env::var("HUIMENG_START_EDITOR").ok().as_deref() == Some("1")
+                || std::env::args().any(|arg| arg == "--editor");
+
+            if !editor_only {
+                // 本地设置不依赖云端，代理配置损坏或离线时仍可恢复。
+                let settings = load_proxy_settings(app.handle());
+                match settings.and_then(|settings| {
+                    build_main_window(app.handle(), &settings)?;
+                    Ok(settings)
+                }) {
+                    Ok(settings) => {
+                        app.manage(settings.clone());
+                        let handle = app.handle().clone();
+                        let locale = app_locale(&handle);
+                        tauri::async_runtime::spawn(async move {
+                            updater::check(handle, settings, locale, false).await;
+                        });
+                    }
+                    Err(message) => {
+                        show_proxy_settings(app.handle())?;
+                        app.dialog()
+                            .message(message)
+                            .title(
+                                app_locale(app.handle()).text("请检查网络代理", "Check Network Proxy"),
+                            )
+                            .kind(MessageDialogKind::Error)
+                            .show(|_| {});
+                    }
+                }
+            }
+            if start_editor {
+                if let Err(err) = show_local_editor(app.handle()) {
+                    eprintln!("[editor] 自动打开本地剪辑窗口失败：{err}");
                 }
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<editor_bridge::EditorBridgeState>() {
+                    state.server.stop();
+                }
+            }
+        });
 }

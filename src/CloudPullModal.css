@@ -1,0 +1,711 @@
+.hm-cloud-dialog {
+  width: min(860px, calc(100vw - 40px));
+  max-height: min(680px, calc(100vh - 48px));
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  background: var(--hm-surface, #16171d);
+  color: #edf0f7;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.62);
+  overflow: hidden;
+}
+
+.hm-cloud-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.hm-cloud-dialog::backdrop {
+  background: rgba(6, 8, 13, 0.72);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.hm-cloud-shell {
+  display: flex;
+  flex-direction: column;
+  max-height: min(680px, calc(100vh - 48px));
+}
+
+.hm-cloud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.hm-cloud-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.hm-cloud-title-group h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.hm-cloud-title-group p {
+  margin: 0;
+  font-size: 12px;
+  color: #93a0ba;
+}
+
+.hm-cloud-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hm-cloud-user-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(45, 212, 191, 0.12);
+  border: 1px solid rgba(45, 212, 191, 0.28);
+  color: #ccfbf1;
+  font-size: 12px;
+}
+
+.hm-cloud-user-host {
+  color: #7dd3fc;
+  font-size: 11px;
+}
+
+.hm-cloud-close {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #cbd5e1;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.hm-cloud-close:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.hm-cloud-error {
+  margin: 12px 20px 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  color: #fecdd3;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.hm-cloud-notice {
+  margin: 12px 20px 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(45, 212, 191, 0.12);
+  border: 1px solid rgba(45, 212, 191, 0.3);
+  color: #99f6e4;
+  font-size: 12px;
+}
+
+/* Auth view */
+.hm-cloud-auth-body {
+  padding: 20px;
+  max-width: 440px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hm-cloud-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 4px;
+}
+
+.hm-cloud-tab {
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: transparent;
+  color: #a3aec7;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.hm-cloud-tab.is-active {
+  background: var(--hm-accent-soft, rgba(139, 124, 246, 0.25));
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.hm-cloud-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hm-cloud-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: #b7c2d9;
+}
+
+.hm-cloud-field input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(9, 11, 16, 0.65);
+  color: #f8fafc;
+  font-size: 13px;
+  outline: none;
+}
+
+.hm-cloud-field input:focus {
+  border-color: var(--hm-accent-bright, #2dd4bf);
+}
+
+.hm-cloud-code-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.hm-cloud-advanced {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 12px;
+  color: #9ba7c2;
+}
+
+.hm-cloud-advanced summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.hm-cloud-advanced-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hm-cloud-preset-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hm-cloud-preset-btn {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #cbd5e1;
+  font-size: 11px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.hm-cloud-preset-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* Picker view */
+.hm-cloud-picker-grid {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  min-height: 360px;
+  flex: 1;
+  overflow: hidden;
+}
+
+.hm-cloud-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 14px 16px;
+  gap: 10px;
+}
+
+.hm-cloud-col + .hm-cloud-col {
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.hm-cloud-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #9aa7c2;
+}
+
+.hm-cloud-search-row {
+  display: flex;
+  gap: 6px;
+}
+
+.hm-cloud-search-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(9, 11, 16, 0.65);
+  color: #f8fafc;
+  font-size: 12px;
+  outline: none;
+}
+
+.hm-cloud-scroll {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 4px;
+}
+
+.hm-cloud-proj-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  color: #e2e8f0;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.hm-cloud-proj-item:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.hm-cloud-proj-item.is-active {
+  background: var(--hm-accent-soft, rgba(139, 124, 246, 0.2));
+  border-color: var(--hm-accent-border, rgba(139, 124, 246, 0.5));
+}
+
+.hm-cloud-proj-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-cloud-proj-meta {
+  font-size: 11px;
+  color: #93a0ba;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hm-cloud-ep-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  cursor: pointer;
+}
+
+.hm-cloud-ep-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.hm-cloud-ep-row.is-checked {
+  border-color: rgba(45, 212, 191, 0.42);
+  background: rgba(45, 212, 191, 0.08);
+}
+
+.hm-cloud-ep-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.hm-cloud-ep-left input[type="checkbox"] {
+  accent-color: #14b8a6;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.hm-cloud-ep-title {
+  font-size: 13px;
+  color: #f1f5f9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-cloud-ep-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-cloud-badge {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+}
+
+.hm-cloud-badge.is-ready {
+  background: rgba(45, 212, 191, 0.14);
+  color: #99f6e4;
+}
+
+.hm-cloud-badge.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
+.hm-cloud-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: #8b97b1;
+  font-size: 12px;
+}
+
+.hm-cloud-empty-promo {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.hm-cloud-promo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(14, 165, 233, 0.1);
+  color: #cfe6fa;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.hm-cloud-promo-bar strong {
+  color: #e0f2fe;
+  font-weight: 600;
+}
+
+.hm-cloud-promo-bar .hm-cloud-link-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.hm-cloud-footer {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 12px 18px;
+  background: rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hm-cloud-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.hm-cloud-opt-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #9aa7c2;
+}
+
+.hm-cloud-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.hm-cloud-seg button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #a8b4cd;
+  font-size: 11.5px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+
+.hm-cloud-seg button.is-active {
+  background: var(--hm-accent-soft, rgba(139, 124, 246, 0.25));
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.hm-cloud-cta-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hm-cloud-estimate {
+  font-size: 11.5px;
+  color: #a5b4cf;
+}
+
+.hm-cloud-estimate.is-error {
+  color: #fda4af;
+}
+
+/* Progress view */
+.hm-cloud-progress-body {
+  padding: 28px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hm-cloud-progress-msg {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.hm-cloud-progress-bar {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.hm-cloud-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #14b8a6, #38bdf8);
+  transition: width 160ms ease;
+}
+
+.hm-cloud-progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: #9ba8c2;
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-cloud-progress-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.hm-cloud-link-btn {
+  border: 0;
+  background: transparent;
+  color: #7dd3fc;
+  font-size: 12px;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
+.hm-cloud-link-btn:hover {
+  text-decoration: underline;
+}
+
+.hm-cloud-link-btn.is-danger {
+  color: #fda4af;
+}
+
+.hm-cloud-primary-btn {
+  border: 0;
+  border-radius: 9px;
+  padding: 9px 18px;
+  background: var(--hm-cta-bg, linear-gradient(135deg, #14b8a6, #0ea5e9));
+  color: #061318;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.hm-cloud-primary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hm-cloud-secondary-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 9px;
+  padding: 8px 14px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.hm-cloud-secondary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hm-cloud-submit-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.hm-cloud-main-tabs {
+  margin: 10px 20px 0;
+  width: fit-content;
+}
+
+.hm-cloud-security-body {
+  padding: 16px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.hm-cloud-sec-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.hm-cloud-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.hm-cloud-sec-head h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  color: #f8fafc;
+}
+
+.hm-cloud-sec-head p {
+  margin: 0;
+  font-size: 12px;
+  color: #93a0ba;
+}
+
+.hm-cloud-sec-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.hm-cloud-feat-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hm-cloud-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: 260px;
+  container-type: inline-size;
+}
+
+.hm-cloud-device-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+}
+
+.hm-cloud-device-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  background: #1b1d25;
+  color: #94a3b8;
+  font-weight: 600;
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.hm-cloud-device-table tbody th,
+.hm-cloud-device-table tbody td {
+  padding: 9px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.hm-cloud-device-table tbody th {
+  font-weight: 500;
+}
+
+.hm-cloud-empty-cell {
+  text-align: center !important;
+  color: #94a3b8 !important;
+  padding: 18px 10px !important;
+}
+
+@media (max-width: 720px) {
+  .hm-cloud-picker-grid {
+    grid-template-columns: 1fr;
+  }
+  .hm-cloud-col + .hm-cloud-col {
+    border-left: 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+  }
+}

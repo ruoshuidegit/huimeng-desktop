@@ -1,0 +1,497 @@
+/* 方案 A「上三下通」骨架、顶部图标+中文页签、顶栏浮层、A/B 切听与 VU 电平表、右键菜单及智能分割样式 */
+.hm-cut-layout {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+}
+
+.hm-cut-shell {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hm-cut-inner-group,
+.hm-cut-media-group {
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hm-cut-panel-workspace,
+.hm-cut-panel-main,
+.hm-cut-panel-tools,
+.hm-cut-panel-player,
+.hm-cut-panel-tracks,
+.hm-cut-panel-properties {
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+/* 与在线版 studio-cut-splitter 完全一致的拖拽手柄 */
+.hm-cut-splitter {
+  width: 8px;
+  position: relative;
+  flex: 0 0 8px;
+  outline: none;
+  background: transparent;
+}
+
+.hm-cut-splitter::after {
+  content: "";
+  position: absolute;
+  inset: 46% 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  transition: background-color 120ms ease;
+}
+
+.hm-cut-splitter.is-horizontal {
+  width: auto;
+  height: 8px;
+  flex: 0 0 8px;
+}
+
+.hm-cut-splitter.is-horizontal::after {
+  inset: 3px 46%;
+}
+
+.hm-cut-splitter:hover::after,
+.hm-cut-splitter:focus-visible::after,
+.hm-cut-splitter[data-separator="active"]::after {
+  background: var(--primary-color);
+}
+
+/* 放大预览模式：仅通过 CSS 隐藏外围区域并固定定位播放器，保证 <video> 挂载不变不中断播放 */
+.hm-editor-shell.is-expanded {
+  padding: 0;
+  gap: 0;
+}
+
+.hm-editor-shell.is-expanded .hm-topbar,
+.hm-editor-shell.is-expanded .hm-cut-splitter,
+.hm-editor-shell.is-expanded .hm-cut-panel-properties,
+.hm-editor-shell.is-expanded .hm-cut-panel-tools,
+.hm-editor-shell.is-expanded .hm-cut-panel-tracks {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.hm-editor-shell.is-expanded .hm-monitor-pane {
+  position: fixed;
+  inset: 0;
+  z-index: 25;
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  border: 0;
+}
+
+/* 收起时间轴：收缩外层面板高度并将剩余空间交给主工作区 */
+.hm-editor-shell.is-folded .hm-tl-body,
+.hm-editor-shell.is-folded .hm-cut-splitter.is-horizontal {
+  display: none;
+}
+
+.hm-editor-shell.is-folded [data-panel]:has(> .hm-cut-panel-tracks) {
+  flex: 0 0 auto !important;
+}
+
+.hm-editor-shell.is-folded [data-panel]:has(> .hm-cut-panel-main) {
+  flex: 1 1 0 !important;
+}
+
+.hm-editor-shell.is-folded .hm-cut-panel-tracks,
+.hm-editor-shell.is-folded .hm-timeline-dock {
+  height: auto;
+  flex: 0 0 auto;
+}
+
+/* 窄屏回退标签页 */
+.hm-cut-mobile {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.hm-cut-mobile__tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--elevated-bg);
+}
+
+.hm-cut-mobile__tabs button {
+  flex: 1;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.hm-cut-mobile__tabs button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--primary-color) 18%, transparent);
+  color: var(--primary-color);
+  font-weight: 600;
+}
+
+.hm-cut-mobile__page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hm-cut-mobile__page[hidden] {
+  display: none;
+}
+
+/* 左侧清爽顶部 5 格（图标 + 2 字中文）+ 二级紧凑切换条 */
+.hm-left-dock {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.hm-left-dock .hm-segmented-tabs {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 2px;
+  padding: 5px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--panel-bg);
+}
+
+.hm-left-dock .hm-seg-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 44px;
+  gap: 3px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 7px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.hm-dock-subbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--elevated-bg);
+}
+
+.hm-nav-subpills {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.hm-nav-subpills button {
+  padding: 2px 8px;
+  height: 22px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.hm-nav-subpills button:hover {
+  color: var(--text-primary);
+  background: var(--tint-1);
+}
+
+.hm-nav-subpills button[aria-pressed="true"] {
+  color: var(--primary-color);
+  background: color-mix(in srgb, var(--primary-color) 16%, transparent);
+  border-color: color-mix(in srgb, var(--primary-color) 34%, transparent);
+}
+
+/* 顶栏 混音浮层 / 导出统一下拉 */
+.hm-popover-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.hm-topbar-popover {
+  position: fixed;
+  top: 50px;
+  right: 12px;
+  z-index: 3000;
+  width: 280px;
+  max-height: calc(100vh - 68px);
+  overflow-y: auto;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--overlay-bg);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hm-topbar-menu {
+  position: fixed;
+  top: 50px;
+  right: 12px;
+  z-index: 3000;
+  width: 252px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--overlay-bg);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hm-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-regular);
+  font-size: 12px;
+  text-align: left;
+}
+
+.hm-menu-item:hover:not(:disabled) {
+  background: var(--hover-bg);
+  color: var(--text-primary);
+}
+
+.hm-menu-item:disabled {
+  opacity: 0.42;
+}
+
+.hm-menu-item.is-primary {
+  color: var(--primary-color);
+  font-weight: 600;
+}
+
+.hm-menu-item.is-danger {
+  color: #f87171;
+}
+
+.hm-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--hairline);
+}
+
+.hm-menu-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.hm-menu-field select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-color);
+  background: var(--panel-bg);
+  color: var(--text-primary);
+  font-size: 11px;
+}
+
+/* 预览底栏：10 格实时 VU 电平表 + A/B 切听胶囊 + 画幅切换 */
+.hm-player-extras {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  justify-self: end;
+  min-width: 0;
+}
+
+.hm-vu-meter {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 14px;
+  padding: 0 3px;
+}
+
+.hm-vu-bar {
+  width: 2.5px;
+  height: 100%;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.12);
+  transition: background-color 60ms linear;
+}
+
+.hm-vu-bar.is-on {
+  background: var(--success-color);
+}
+
+.hm-vu-bar.is-on.is-warn {
+  background: var(--warning-color);
+}
+
+.hm-vu-bar.is-on.is-peak {
+  background: var(--danger-color);
+}
+
+.hm-ab-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: var(--panel-bg);
+  gap: 2px;
+}
+
+.hm-ab-group button {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.hm-ab-group button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--primary-color) 20%, transparent);
+  color: var(--primary-color);
+  font-weight: 600;
+}
+
+.hm-aspect-select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: var(--panel-bg);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 右键上下文菜单与智能分割浮层 */
+.hm-context-menu {
+  position: fixed;
+  z-index: 4200;
+  min-width: 176px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--overlay-bg);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hm-smart-split-pop {
+  position: fixed;
+  z-index: 3800;
+  width: 286px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--overlay-bg);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hm-smart-split-pop__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.hm-smart-split-pop__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.hm-tl-clip.is-reorder-before::before,
+.hm-tl-clip.is-reorder-after::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--primary-color);
+  box-shadow: 0 0 8px var(--primary-color);
+  z-index: 12;
+  pointer-events: none;
+}
+
+.hm-tl-clip.is-reorder-before::before { left: -2px; }
+.hm-tl-clip.is-reorder-after::after { right: -2px; }
+
+.hm-lane-detach-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  background: var(--tint-1);
+  color: var(--text-secondary);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.hm-lane-detach-btn:hover:not(:disabled) {
+  color: var(--primary-color);
+  border-color: color-mix(in srgb, var(--primary-color) 42%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+}

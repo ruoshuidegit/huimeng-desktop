@@ -1,0 +1,25 @@
+[package]
+name = "hm-security-core"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated security verification, obfuscation, taint state, and lease core for Huimeng Desktop"
+
+[features]
+default = []
+commercial-gui = []
+strict-signature-check = []
+
+[build-dependencies]
+ring = "0.17"
+
+[dependencies]
+ring = "0.17"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

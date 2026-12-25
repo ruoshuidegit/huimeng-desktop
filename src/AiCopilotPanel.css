@@ -1,0 +1,160 @@
+.hm-copilot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.08));
+  background: var(--panel-bg, #111318);
+}
+
+.hm-copilot__loc {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary, #9ea8b8);
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--tint-1, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.06));
+}
+
+.hm-copilot__loc.is-cue {
+  border-color: color-mix(in srgb, var(--primary-color, #5ea1ff) 40%, transparent);
+  background: color-mix(in srgb, var(--primary-color, #5ea1ff) 12%, transparent);
+  color: var(--text-primary, #f0f4fa);
+}
+
+.hm-copilot__loc strong {
+  color: var(--text-primary, #f0f4fa);
+  font-weight: 500;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hm-copilot__loc time {
+  font-variant-numeric: tabular-nums;
+  color: var(--primary-color, #5ea1ff);
+  white-space: nowrap;
+}
+
+.hm-copilot__loc-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hm-copilot__presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hm-copilot__chip {
+  border: 1px solid var(--border-color, #2a303c);
+  background: var(--elevated-bg, #151820);
+  color: var(--text-primary, #f0f4fa);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.hm-copilot__chip:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--primary-color, #5ea1ff) 50%, transparent);
+  color: var(--primary-color, #5ea1ff);
+}
+
+.hm-copilot__chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hm-copilot__messages {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.hm-copilot__msg {
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.hm-copilot__msg p {
+  margin: 0;
+}
+
+.hm-copilot__msg.is-user {
+  align-self: flex-end;
+  max-width: 90%;
+  background: color-mix(in srgb, var(--primary-color, #5ea1ff) 18%, transparent);
+  color: var(--text-primary, #f0f4fa);
+}
+
+.hm-copilot__msg.is-assistant {
+  align-self: flex-start;
+  width: 100%;
+  background: var(--elevated-bg, #151820);
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.08));
+  color: var(--text-secondary, #c2cbda);
+}
+
+.hm-copilot__handoff {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-copilot__handoff pre {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-color, #090a0d);
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.08));
+  color: var(--text-primary, #f0f4fa);
+  font-size: 10.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hm-copilot__composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.hm-copilot__composer input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, #2a303c);
+  background: var(--bg-color, #090a0d);
+  color: var(--text-primary, #f0f4fa);
+  font-size: 11.5px;
+}
+
+.hm-copilot__composer input:focus {
+  outline: none;
+  border-color: var(--primary-color, #5ea1ff);
+}

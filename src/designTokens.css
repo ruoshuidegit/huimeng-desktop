@@ -1,0 +1,58 @@
+/* 由 scripts/sync-editor-tokens.py 从 huimeng-main/web-frontend/src/styles/design-tokens.json 生成，请勿手改。 */
+html.local-editor-mode {
+  color-scheme: only dark;
+  --bg-color: #090a0d;
+  --panel-bg: #111216;
+  --elevated-bg: #181a20;
+  --hover-bg: #22252e;
+  --overlay-bg: #16181e;
+  --border-color: #2b2f3a;
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --hairline: rgba(255, 255, 255, 0.1);
+  --surface-1: rgba(255, 255, 255, 0.05);
+  --tint-1: rgba(255, 255, 255, 0.05);
+  --tint-2: rgba(255, 255, 255, 0.09);
+  --tint-3: rgba(255, 255, 255, 0.14);
+  --primary-color: #5ea1ff;
+  --success-color: #34d399;
+  --warning-color: #f5b544;
+  --danger-color: #ef4444;
+  --info-color: #94a3b8;
+  --dialog-backdrop: rgba(4, 5, 8, 0.74);
+  --text-primary: #f5f7fa;
+  --text-regular: #dce1ea;
+  --text-secondary: #a7afbe;
+  --text-muted: #858d9d;
+  --action-bg: #f5f7fa;
+  --action-text: #090a0d;
+  --action-hover: #ffffff;
+  --scrollbar-thumb: #3a3f4b;
+  --scrollbar-thumb-hover: #525866;
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.62), 0 4px 12px rgba(0, 0, 0, 0.36);
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 16px;
+  --radius-pill: 999px;
+  --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  /* 统一映射旧 --hm-* 语义变量至冷黑灰 + #5ea1ff 蓝 */
+  --hm-bg: var(--bg-color);
+  --hm-surface: var(--panel-bg);
+  --hm-surface-2: var(--elevated-bg);
+  --hm-surface-active: var(--hover-bg);
+  --hm-accent: var(--primary-color);
+  --hm-accent-hover: color-mix(in srgb, var(--primary-color) 86%, white);
+  --hm-accent-bright: var(--primary-color);
+  --hm-accent-soft: color-mix(in srgb, var(--primary-color) 18%, transparent);
+  --hm-accent-border: color-mix(in srgb, var(--primary-color) 52%, transparent);
+  --hm-on-accent: var(--action-text);
+  --hm-hero-bg: radial-gradient(620px 180px at 78% 15%, rgba(94, 161, 255, 0.22), transparent 70%), radial-gradient(520px 160px at 18% 90%, rgba(52, 211, 153, 0.14), transparent 72%), linear-gradient(125deg, #141720 0%, #111319 52%, #181c26 100%);
+  --hm-cta-bg: linear-gradient(135deg, #5ea1ff, #3b82f6);
+  --hm-cta-shadow: 0 8px 24px rgba(94, 161, 255, 0.24);
+  background: var(--bg-color);
+  color: var(--text-primary);
+  font-family: var(--font-family);
+}

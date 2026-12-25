@@ -14,12 +14,19 @@ type ChromeState = {
   focused: boolean;
 };
 
-type WindowAction = "menu" | "minimize" | "toggle-maximize" | "close" | "start-dragging";
+type WindowAction =
+  | "menu"
+  | "minimize"
+  | "toggle-maximize"
+  | "close"
+  | "start-dragging"
+  | "open-editor";
 
 const labels = {
   "zh-CN": {
     brand: "慧梦",
     workspace: "创作工作台",
+    localEditor: "本地剪辑",
     menu: "应用菜单",
     minimize: "最小化",
     maximize: "最大化",
@@ -31,6 +38,7 @@ const labels = {
   en: {
     brand: "Huimeng",
     workspace: "Creative workspace",
+    localEditor: "Local Editor",
     menu: "App menu",
     minimize: "Minimize",
     maximize: "Maximize",
@@ -131,6 +139,14 @@ function Chrome() {
       </button>
       <span className="chrome-divider" aria-hidden="true" />
       <span className="chrome-workspace" aria-hidden="true">{text.workspace}</span>
+      <button
+        className="chrome-editor-pill"
+        type="button"
+        title={text.localEditor}
+        onClick={() => void perform("open-editor")}
+      >
+        {text.localEditor}
+      </button>
       <div className="chrome-drag-space" />
       {failure && (
         <div className="chrome-feedback" role="alert">

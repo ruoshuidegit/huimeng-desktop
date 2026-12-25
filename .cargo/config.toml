@@ -1,0 +1,8 @@
+[build]
+rustflags = [
+  "--remap-path-prefix=/Users=u",
+  "--remap-path-prefix=/home=h",
+  "--remap-path-prefix=/rustc=r",
+  "--remap-path-prefix=C:\\Users=u",
+  "--remap-path-prefix=D:\\a=w",
+]

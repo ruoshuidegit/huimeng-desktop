@@ -1,0 +1,385 @@
+/* 配乐决策 (34px) 与剧情划分 (28px) 双轨及右侧单段编辑样式（对齐在线版 TimelineAutoScore.scss） */
+.hm-timeline-dock {
+  --hm-score: 34px;
+  --hm-story: 28px;
+}
+
+.hm-tl-header-cell.is-score {
+  --hm-lane: var(--hm-score);
+  --hm-channel: #5ea1ff;
+}
+
+.hm-tl-header-cell.is-story {
+  --hm-lane: var(--hm-story);
+  --hm-channel: #34d399;
+}
+
+.hm-lane-score {
+  --hm-lane: var(--hm-score);
+  background: color-mix(in srgb, #5ea1ff 4%, var(--hm-surface));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.hm-lane-story {
+  --hm-lane: var(--hm-story);
+  background: color-mix(in srgb, var(--hm-surface) 92%, #000000);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.hm-score-cue {
+  --score-accent: #5ea1ff;
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  padding-right: 2px;
+  z-index: 2;
+}
+
+.hm-score-cue.is-keep { --score-accent: #94a3b8; }
+.hm-score-cue.is-focus { --score-accent: #f5b544; }
+.hm-score-cue.is-add { --score-accent: #34d399; }
+.hm-score-cue.is-replace { --score-accent: #5ea1ff; }
+.hm-score-cue.is-silence { --score-accent: #f87171; }
+
+.hm-score-cue > button {
+  cursor: pointer;
+  width: 100%;
+  height: 100%;
+  text-align: left;
+  padding: 0 8px;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid color-mix(in srgb, var(--score-accent) 32%, transparent);
+  border-radius: 4px;
+  color: var(--score-accent);
+  background: color-mix(in srgb, var(--score-accent) 14%, transparent);
+}
+
+.hm-score-cue > button:hover,
+.hm-score-cue.is-selected > button {
+  border-color: var(--score-accent);
+  background: color-mix(in srgb, var(--score-accent) 28%, transparent);
+}
+
+.hm-score-cue__edge {
+  position: absolute;
+  left: -5px;
+  top: 0;
+  width: 9px;
+  height: 100%;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 5;
+}
+
+.hm-score-cue__edge:hover,
+.hm-score-cue__edge.is-dragging {
+  background: var(--score-accent);
+  border-radius: 3px;
+}
+
+.hm-story-seg {
+  --story-accent: #5ea1ff;
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--story-accent) 34%, transparent);
+  background: color-mix(in srgb, var(--story-accent) 15%, transparent);
+  color: #dce1ea;
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-align: left;
+  z-index: 2;
+}
+
+.hm-story-seg.is-tone-1 { --story-accent: #34d399; }
+.hm-story-seg.is-tone-2 { --story-accent: #f5b544; }
+.hm-story-seg.is-tone-3 { --story-accent: #38bdf8; }
+.hm-story-seg.is-tone-4 { --story-accent: #a78bfa; }
+.hm-story-seg.is-tone-5 { --story-accent: #fb7185; }
+
+.hm-story-seg:hover,
+.hm-story-seg.is-selected {
+  border-color: var(--story-accent);
+  background: color-mix(in srgb, var(--story-accent) 28%, transparent);
+}
+
+.hm-story-seg__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.hm-story-seg__dur {
+  flex: none;
+  font-size: 10px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 右侧单段配乐决策检查器与整集配乐方案卡 */
+.hm-score-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hm-score-picker {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 28px 28px;
+  align-items: center;
+  gap: 4px;
+}
+
+.hm-score-picker select {
+  width: 100%;
+  height: 28px;
+  font-size: 12px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--hm-line);
+  background: #080a104d;
+  color: inherit;
+}
+
+.hm-score-actions {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.hm-score-actions button {
+  padding: 5px 2px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid var(--hm-line);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.hm-score-actions button[aria-pressed="true"] {
+  border-color: #5ea1ff;
+  background: rgba(94, 161, 255, 0.22);
+  color: #f5f7fa;
+  font-weight: 600;
+}
+
+.hm-score-actions button.is-silence[aria-pressed="true"] {
+  border-color: #f87171;
+  background: rgba(248, 113, 113, 0.2);
+}
+
+.hm-score-actions button.is-add[aria-pressed="true"] {
+  border-color: #34d399;
+  background: rgba(52, 211, 153, 0.2);
+}
+
+.hm-score-actions button.is-focus[aria-pressed="true"] {
+  border-color: #f5b544;
+  background: rgba(245, 181, 68, 0.2);
+}
+
+.hm-score-actions button:disabled {
+  opacity: 0.45;
+}
+
+.hm-score-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-line);
+  background: rgba(94, 161, 255, 0.06);
+}
+
+.hm-score-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.hm-score-card__head strong {
+  font-size: 12px;
+  color: #f5f7fa;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hm-score-card__selects {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.hm-score-card__selects select {
+  flex: 1;
+  height: 26px;
+  font-size: 11px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: 1px solid var(--hm-line);
+  background: #080a104d;
+  color: inherit;
+}
+
+.hm-score-card__summary {
+  font-size: 11px;
+  color: #a7afbe;
+  line-height: 1.45;
+  margin: 0;
+}
+
+.hm-score-card__cues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.hm-score-error {
+  font-size: 11px;
+  color: #f87171;
+  margin: 0;
+}
+
+/* 轨道头常态极简（图标+短名+轨号），悬停/聚焦或激活态显示控制按钮 */
+.hm-tl-header-cell.has-controls {
+  padding: 0 8px;
+  gap: 5px;
+  position: relative;
+}
+
+.hm-tl-header-cell .hm-lane-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hm-tl-header-cell .hm-lane-id {
+  margin-left: auto;
+  color: #8994aa;
+  font-size: 10px;
+  font-weight: 500;
+  flex: none;
+}
+
+.hm-lane-controls {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 2px;
+  border-radius: 5px;
+  background: var(--elevated-bg);
+  border: 1px solid var(--hairline);
+  transition: opacity 120ms ease;
+}
+
+.hm-tl-header-cell.has-controls:hover .hm-lane-id,
+.hm-tl-header-cell.has-controls:focus-within .hm-lane-id,
+.hm-tl-header-cell.has-controls.has-muted .hm-lane-id,
+.hm-tl-header-cell.has-controls.has-solo .hm-lane-id,
+.hm-tl-header-cell.has-controls.has-locked .hm-lane-id {
+  opacity: 0;
+}
+
+.hm-tl-header-cell.has-controls:hover .hm-lane-controls,
+.hm-tl-header-cell.has-controls:focus-within .hm-lane-controls {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.hm-tl-header-cell.has-controls.has-muted .hm-lane-controls,
+.hm-tl-header-cell.has-controls.has-solo .hm-lane-controls,
+.hm-tl-header-cell.has-controls.has-locked .hm-lane-controls {
+  opacity: 1;
+  pointer-events: auto;
+  background: transparent;
+  border-color: transparent;
+}
+
+.hm-tl-header-cell.has-controls.has-muted:not(:hover):not(:focus-within) .hm-lane-controls > :not(.is-muted),
+.hm-tl-header-cell.has-controls.has-solo:not(:hover):not(:focus-within) .hm-lane-controls > :not(.is-solo),
+.hm-tl-header-cell.has-controls.has-locked:not(:hover):not(:focus-within) .hm-lane-controls > :not(.is-locked) {
+  display: none;
+}
+
+.hm-lane-ctl {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #8b95a9;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.hm-lane-ctl:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #edf0f7;
+}
+
+.hm-lane-ctl.is-muted {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.hm-lane-ctl.is-solo {
+  color: #f5b544;
+  background: rgba(245, 181, 68, 0.18);
+  border-color: rgba(245, 181, 68, 0.42);
+}
+
+.hm-lane-ctl.is-locked {
+  color: #5ea1ff;
+  background: rgba(94, 161, 255, 0.16);
+  border-color: rgba(94, 161, 255, 0.35);
+}
+
+.hm-lane-vol {
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  color: #858d9d;
+  padding: 0 2px;
+  min-width: 24px;
+  text-align: right;
+  cursor: ns-resize;
+}
+
+.hm-tl-header-cell.has-controls .hm-lane-vol:hover {
+  color: #dce1ea;
+}

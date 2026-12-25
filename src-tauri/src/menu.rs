@@ -52,6 +52,14 @@ pub fn build(app: &tauri::AppHandle, locale: DesktopLocale) -> tauri::Result<Men
         ],
     )?)?;
 
+    let open_editor = MenuItem::with_id(
+        app,
+        "local-editor",
+        text("本地自动剪辑…", "Local Auto Editor…"),
+        true,
+        Some("CmdOrCtrl+Shift+E"),
+    )?;
+
     #[cfg(not(any(
         target_os = "linux",
         target_os = "dragonfly",
@@ -64,6 +72,8 @@ pub fn build(app: &tauri::AppHandle, locale: DesktopLocale) -> tauri::Result<Men
         text("文件", "File"),
         true,
         &[
+            &open_editor,
+            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::close_window(app, Some(text("关闭窗口", "Close Window")))?,
             #[cfg(not(target_os = "macos"))]
             &PredefinedMenuItem::quit(app, Some(text("退出慧梦", "Quit Huimeng")))?,
@@ -75,6 +85,10 @@ pub fn build(app: &tauri::AppHandle, locale: DesktopLocale) -> tauri::Result<Men
         text("编辑", "Edit"),
         true,
         &[
+            // macOS 的标准“撤销”优先派发给 WKWebView 的文本栈，时间轴收不到 ⌘Z。
+            #[cfg(all(target_os = "macos", feature = "editor-only"))]
+            &MenuItem::with_id(app, "editor-undo", text("撤销", "Undo"), true, Some("CmdOrCtrl+Z"))?,
+            #[cfg(not(all(target_os = "macos", feature = "editor-only")))]
             &PredefinedMenuItem::undo(app, Some(text("撤销", "Undo")))?,
             &PredefinedMenuItem::redo(app, Some(text("重做", "Redo")))?,
             &PredefinedMenuItem::separator(app)?,
@@ -125,6 +139,20 @@ pub fn build(app: &tauri::AppHandle, locale: DesktopLocale) -> tauri::Result<Men
             #[cfg(not(target_os = "macos"))]
             &check_updates,
         ],
+    )?)?;
+
+    let editor_top_item = MenuItem::with_id(
+        app,
+        "local-editor",
+        text("打开本地自动剪辑…", "Open Local Auto Editor…"),
+        true,
+        None::<&str>,
+    )?;
+    menu.append(&Submenu::with_items(
+        app,
+        text("本地剪辑", "Local Editor"),
+        true,
+        &[&editor_top_item],
     )?)?;
 
     let proxy_item = MenuItem::with_id(

@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "local-editor",
+  "description": "仅供本地自动剪辑工作台窗口使用",
+  "windows": ["local-editor"],
+  "permissions": [
+    "core:default",
+    "dialog:default"
+  ]
+}

@@ -216,6 +216,7 @@ pub enum WindowAction {
     Close,
     StartDragging,
     Menu,
+    OpenEditor,
 }
 
 #[tauri::command]
@@ -248,6 +249,15 @@ pub async fn desktop_window_action(webview: Webview, action: WindowAction) -> Re
                     .to_string()
             })?;
             popup_menu(&window, menu).await
+        }
+        WindowAction::OpenEditor => {
+            let handle = window.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = crate::show_local_editor(&handle) {
+                    eprintln!("[editor] 从标题栏打开本地自动剪辑失败：{err}");
+                }
+            });
+            Ok(())
         }
     };
     result.map_err(|error| action_error(&window, error))
