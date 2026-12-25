@@ -974,7 +974,7 @@ fn compose_with_policy(
             }
             cmd.arg("-i").arg(path);
         }
-        cmd.arg("-filter_complex_script").arg(&filter_script_path);
+        cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(&filter_script_path);
         cmd.args(["-map", "[export_v]"]);
         if has_any_output_audio {
             cmd.args(["-map", "[export_a]", "-c:a", "aac", "-b:a", "192k"]);
@@ -1289,7 +1289,7 @@ fn burn_text_layers_with_policy(
             }
             cmd.arg("-i").arg(path);
         }
-        cmd.arg("-filter_complex_script").arg(&filter_script);
+        cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(&filter_script);
         cmd.args(["-map", &format!("[{current_v_label}]"), "-map", "0:a?", "-c:a", "copy"]);
         cmd.args(build_encoder_args(enc));
         if let Some(ref tid) = export_policy.trace_id {

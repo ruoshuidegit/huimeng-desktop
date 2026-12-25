@@ -299,7 +299,7 @@ fn run_ffmpeg_audio_filter(
     for p in inputs {
         cmd.arg("-i").arg(p);
     }
-    cmd.arg("-filter_complex_script").arg(script_path);
+    cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(script_path);
     cmd.args(["-map", map_label, "-vn"]);
     cmd.args(stem_codec_args(format));
     cmd.arg(dunce::simplified(out_path));

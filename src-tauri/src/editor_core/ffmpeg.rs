@@ -296,6 +296,60 @@ pub fn detect_video_encoder(ffmpeg_bin: &Path) -> String {
     "libx264".to_string()
 }
 
+/// 解析 `ffmpeg -version` 首行以决定复杂滤镜脚本参数：
+/// FFmpeg 7.0+ 支持 `-/filter_complex <path>`，FFmpeg 9.0+ 已移除旧选项 `-filter_complex_script`；
+/// 6.x 及更早版本回退 `-filter_complex_script`。
+pub(crate) fn select_filter_complex_script_flag_from_version(version_output: &str) -> &'static str {
+    let first_line = version_output.lines().next().unwrap_or("").trim();
+    if let Some(rest) = first_line.strip_prefix("ffmpeg version ") {
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let without_epoch = token.split_once(':').map(|(_, rhs)| rhs).unwrap_or(token);
+        let cleaned = without_epoch.trim_start_matches(['n', 'v', 'V']);
+        if let Some(major_str) = cleaned.split(['.', '-', '_']).next() {
+            if let Ok(major) = major_str.parse::<u32>() {
+                return if major >= 7 {
+                    "-/filter_complex"
+                } else {
+                    "-filter_complex_script"
+                };
+            }
+        }
+        if token.starts_with("N-") {
+            return "-/filter_complex";
+        }
+    }
+    "-/filter_complex"
+}
+
+/// 返回当前 `ffmpeg_bin` 兼容的复杂滤镜脚本参数（按二进制指纹缓存）。
+pub fn filter_complex_script_flag(ffmpeg_bin: &Path) -> &'static str {
+    static FLAG_CACHE: Mutex<Option<(PathBuf, super::av_sync::Stamp, &'static str)>> =
+        Mutex::new(None);
+    if let Ok(stamp) = super::av_sync::stamp(ffmpeg_bin) {
+        if let Ok(guard) = FLAG_CACHE.lock() {
+            if let Some((path, saved_stamp, flag)) = guard.as_ref() {
+                if path == ffmpeg_bin && *saved_stamp == stamp {
+                    return *flag;
+                }
+            }
+        }
+        let flag = make_command(ffmpeg_bin)
+            .args(["-hide_banner", "-version"])
+            .output()
+            .ok()
+            .map(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                select_filter_complex_script_flag_from_version(&text)
+            })
+            .unwrap_or("-/filter_complex");
+        if let Ok(mut guard) = FLAG_CACHE.lock() {
+            *guard = Some((ffmpeg_bin.to_path_buf(), stamp, flag));
+        }
+        return flag;
+    }
+    "-/filter_complex"
+}
+
 pub fn resolve_ffmpeg_tools() -> Result<FfmpegTools, EditorError> {
     let ffmpeg_bin = resolve_binary_checked("ffmpeg")?;
     let ffprobe_bin = resolve_binary_checked("ffprobe")?;
@@ -1941,5 +1995,33 @@ mod tests {
         let hit2 = detect_typo_in_text("穿上这件小棉奥", &glossary).unwrap();
         assert_eq!(hit2.wrong_term, "小棉奥");
         assert_eq!(hit2.suggested_term, "小棉袄");
+    }
+
+    #[test]
+    fn filter_complex_script_flag_handles_ffmpeg_versions() {
+        for modern in [
+            "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026",
+            "ffmpeg version 8.1.2 Copyright (c) 2000-2026",
+            "ffmpeg version 7.0 Copyright (c) 2000-2024",
+            "ffmpeg version n7.1.1-1-gabcdef",
+            "ffmpeg version N-118234-gabcdef",
+        ] {
+            assert_eq!(
+                select_filter_complex_script_flag_from_version(modern),
+                "-/filter_complex",
+                "unexpected flag for {modern}"
+            );
+        }
+        for legacy in [
+            "ffmpeg version 6.1.1 Copyright (c) 2000-2023",
+            "ffmpeg version 5.1.4 Copyright (c) 2000-2023",
+            "ffmpeg version 7:6.1.1-3ubuntu5 Copyright (c) 2000-2023",
+        ] {
+            assert_eq!(
+                select_filter_complex_script_flag_from_version(legacy),
+                "-filter_complex_script",
+                "unexpected flag for {legacy}"
+            );
+        }
     }
 }

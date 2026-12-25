@@ -3896,7 +3896,7 @@ fn render_original_v1_wav(
     for p in &inputs {
         cmd.arg("-i").arg(p);
     }
-    cmd.arg("-filter_complex_script").arg(&filter_path);
+    cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(&filter_path);
     cmd.args(["-map", "[sep_out]", "-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"])
         .arg(dunce::simplified(out_wav));
     let out = cmd

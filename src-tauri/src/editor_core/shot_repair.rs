@@ -630,7 +630,7 @@ pub(super) fn repair(
     if let Some(graph) = &graph {
         let script = temp.path().join("picture.filter");
         fs::write(&script, graph).map_err(io_error)?;
-        cmd.arg("-filter_complex_script")
+        cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin))
             .arg(dunce::simplified(&script))
             .args([
                 "-map",

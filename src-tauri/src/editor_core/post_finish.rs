@@ -317,7 +317,7 @@ pub fn run_post_finish(
         let mut cmd = make_command(&tools.ffmpeg_bin);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
             .arg(&clean_master)
-            .arg("-filter_complex_script")
+            .arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin))
             .arg(&script_path)
             .args(["-map", "[vfin]", "-map", "0:a?", "-c:a", "copy"]);
         cmd.args(render::build_encoder_args(enc));
