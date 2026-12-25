@@ -63,7 +63,7 @@ jobs:
             os: macos
             arch: aarch64
             rust-target: aarch64-apple-darwin
-          - runner: macos-15
+          - runner: macos-latest
             os: macos
             arch: x86_64
             rust-target: x86_64-apple-darwin
