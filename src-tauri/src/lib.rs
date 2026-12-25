@@ -1,8 +1,9 @@
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use tauri::webview::DownloadEvent;
 #[cfg(not(target_os = "windows"))]
-use tauri::webview::{DownloadEvent, PageLoadEvent};
+use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
@@ -237,7 +238,8 @@ pub fn show_local_editor(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_settings_url;
+    use super::{is_local_settings_url, sanitize_download_filename, suggested_download_filename};
+    use std::path::Path;
 
     #[test]
     fn settings_navigation_only_allows_local_app_origins() {
@@ -255,6 +257,74 @@ mod tests {
         ] {
             assert!(!is_local_settings_url(&url.parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn suggested_download_filename_preserves_blob_extension_and_unicode() {
+        assert_eq!(
+            suggested_download_filename(
+                Path::new("/Users/ruoshui/Downloads/image-1798208284.png"),
+                "blob:https://tapxflow.com/48de7670-a2c4-4c1b-bea5-53257a358501",
+            ),
+            "image-1798208284.png"
+        );
+        assert_eq!(
+            suggested_download_filename(
+                Path::new("/Users/ruoshui/Downloads/角色三视图 (1).png"),
+                "blob:https://tapxflow.com/48de7670-a2c4-4c1b-bea5-53257a358501",
+            ),
+            "角色三视图 (1).png"
+        );
+        assert_eq!(
+            suggested_download_filename(
+                Path::new("/Users/ruoshui/Downloads/第一幕分镜.zip"),
+                "blob:https://tapxflow.com/48de7670-a2c4-4c1b-bea5-53257a358501",
+            ),
+            "第一幕分镜.zip"
+        );
+    }
+
+    #[test]
+    fn sanitize_download_filename_handles_illegal_and_reserved_names() {
+        assert_eq!(
+            sanitize_download_filename("..a/b\\c:d*e?f\"g<h>i|j\n.."),
+            "a_b_c_d_e_f_g_h_i_j_"
+        );
+        assert_eq!(sanitize_download_filename("CON.png"), "_CON.png");
+        assert_eq!(sanitize_download_filename("nul"), "_nul");
+        assert_eq!(sanitize_download_filename(" ... "), "download");
+    }
+
+    #[test]
+    fn suggested_download_filename_falls_back_on_generic_or_empty_destination() {
+        assert_eq!(
+            suggested_download_filename(
+                Path::new("/Users/ruoshui/Downloads/Unknown"),
+                "https://cdn.example.com/assets/poster.webp?token=abc#top",
+            ),
+            "poster.webp"
+        );
+        assert_eq!(
+            suggested_download_filename(
+                Path::new(""),
+                "https://cdn.example.com/assets/video.mp4?exp=123#frag",
+            ),
+            "video.mp4"
+        );
+        assert_eq!(
+            suggested_download_filename(
+                Path::new("/Users/ruoshui/Downloads/Unknown"),
+                "blob:https://tapxflow.com/48de7670-a2c4-4c1b-bea5-53257a358501",
+            ),
+            "download"
+        );
+        assert_eq!(
+            suggested_download_filename(
+                Path::new(""),
+                "blob:https://tapxflow.com/48de7670-a2c4-4c1b-bea5-53257a358501",
+            ),
+            "download"
+        );
     }
 }
 
@@ -279,9 +349,9 @@ fn build_main_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result
     {
         builder = builder.proxy_url(url);
     }
-    let dir = archive_dir().unwrap_or_else(|| PathBuf::from("."));
     let page_load_app = app.clone();
     let focus_app = app.clone();
+    let download_app = app.clone();
     builder
         .on_page_load(move |_webview, payload| {
             if matches!(payload.event(), PageLoadEvent::Finished) {
@@ -291,21 +361,7 @@ fn build_main_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result
                 });
             }
         })
-        .on_download(move |_webview, event| match event {
-            DownloadEvent::Requested { url, destination } => {
-                *destination = archive_destination(url.as_str(), &dir);
-                true
-            }
-            DownloadEvent::Finished { path, success, .. } => {
-                if success {
-                    if let Some(p) = path {
-                        println!("[archive] saved: {}", p.display());
-                    }
-                }
-                true
-            }
-            _ => true,
-        })
+        .on_download(move |_webview, event| handle_cloud_download_event(&download_app, event))
         .build()
         .and_then(|window| {
             window.on_window_event(move |event| {
@@ -336,40 +392,209 @@ fn build_main_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result
     Ok(())
 }
 
-fn archive_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = PathBuf::from(home).join("Movies").join("Huimeng");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+static LAST_DOWNLOAD_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+const LAST_DOWNLOAD_DIR_FILE: &str = "last-download-dir.txt";
+
+fn last_download_dir_cache() -> &'static Mutex<Option<PathBuf>> {
+    LAST_DOWNLOAD_DIR.get_or_init(|| Mutex::new(None))
 }
 
-fn sanitize_filename(name: &str) -> String {
+fn last_download_dir_file(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|d| d.join(LAST_DOWNLOAD_DIR_FILE))
+}
+
+fn sanitize_download_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
                 '_'
+            } else {
+                c
             }
         })
         .collect();
-    if cleaned.is_empty() {
-        "download".to_string()
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() {
+        return "download".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let is_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{trimmed}")
     } else {
-        cleaned
+        trimmed.to_string()
     }
 }
 
-fn archive_destination(url: &str, base: &PathBuf) -> PathBuf {
-    let raw_name = url.rsplit('/').next().unwrap_or("");
-    let raw_name = raw_name.split('?').next().unwrap_or("");
-    let name = sanitize_filename(raw_name);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    base.join(format!("{}_{}", stamp, name))
+fn is_generic_download_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown")
+}
+
+fn suggested_download_filename(destination: &Path, url: &str) -> String {
+    let is_inline_url = url.starts_with("blob:") || url.starts_with("data:");
+    if let Some(file_name) = destination.file_name().and_then(|n| n.to_str()) {
+        if !is_generic_download_name(file_name) {
+            return sanitize_download_filename(file_name);
+        }
+    }
+    if !is_inline_url {
+        let without_fragment = url.split('#').next().unwrap_or(url);
+        let without_query = without_fragment
+            .split('?')
+            .next()
+            .unwrap_or(without_fragment);
+        if let Some(tail) = without_query.rsplit('/').next() {
+            if !tail.trim().is_empty() {
+                return sanitize_download_filename(tail);
+            }
+        }
+    }
+    "download".to_string()
+}
+
+fn resolve_initial_download_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if let Ok(guard) = last_download_dir_cache().lock() {
+        if let Some(dir) = guard.as_ref() {
+            if dir.is_dir() {
+                return Some(dir.clone());
+            }
+        }
+    }
+    if let Some(path) = last_download_dir_file(app) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            let candidate = PathBuf::from(trimmed);
+            if !trimmed.is_empty() && candidate.is_dir() {
+                if let Ok(mut guard) = last_download_dir_cache().lock() {
+                    *guard = Some(candidate.clone());
+                }
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(dir) = dirs::download_dir().filter(|d| d.is_dir()) {
+        return Some(dir);
+    }
+    let archive = editor_core::model::default_archive_dir()?;
+    let _ = std::fs::create_dir_all(&archive);
+    archive.is_dir().then_some(archive)
+}
+
+fn remember_download_dir(app: &tauri::AppHandle, dir: &Path) {
+    if let Ok(mut guard) = last_download_dir_cache().lock() {
+        *guard = Some(dir.to_path_buf());
+    }
+    if let Some(path) = last_download_dir_file(app) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, dir.to_string_lossy().as_bytes());
+    }
+}
+
+fn pick_download_destination(
+    app: &tauri::AppHandle,
+    suggested_name: &str,
+    initial_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    // 不可调用 tauri-plugin-dialog 的 blocking_save_file：它在主线程派发并阻塞等待，
+    // 而 macOS on_download 回调本身已在 AppKit 主线程，会直接死锁。
+    let locale = app_locale(app);
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(locale.text("保存文件", "Save File"))
+        .set_file_name(suggested_name)
+        .set_can_create_directories(true);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(ext) = Path::new(suggested_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| (1..=10).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        {
+            let ext = ext.to_ascii_lowercase();
+            dialog = dialog
+                .add_filter(
+                    format!("{} (*.{})", ext.to_ascii_uppercase(), ext),
+                    &[ext.as_str()],
+                )
+                .add_filter(locale.text("所有文件", "All Files"), &["*"]);
+        }
+        // 在独立 STA 线程弹出 IFileSaveDialog，避免 WebView2 DownloadStarting 同步回调
+        // 内的 COM 重入错误及跨线程 HWND 死锁。
+        return std::thread::spawn(move || dialog.save_file())
+            .join()
+            .ok()
+            .flatten();
+    }
+    #[cfg(not(target_os = "windows"))]
+    dialog.save_file()
+}
+
+pub(crate) fn handle_cloud_download_event(app: &tauri::AppHandle, event: DownloadEvent) -> bool {
+    match event {
+        DownloadEvent::Requested { url, destination } => {
+            let suggested = suggested_download_filename(destination, url.as_str());
+            let initial_dir = resolve_initial_download_dir(app);
+            match pick_download_destination(app, &suggested, initial_dir) {
+                Some(chosen) => {
+                    if let Some(parent) = chosen.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = std::fs::create_dir_all(parent);
+                            remember_download_dir(app, parent);
+                        }
+                    }
+                    // 系统保存弹窗已二次确认替换，先删除旧文件避免 WKDownload 失败或 WebView2 自动重命名。
+                    if chosen.is_file() {
+                        let _ = std::fs::remove_file(&chosen);
+                    }
+                    *destination = chosen;
+                    true
+                }
+                None => false,
+            }
+        }
+        DownloadEvent::Finished { path, success, .. } => {
+            if success {
+                if let Some(p) = path {
+                    println!("[download] saved: {}", p.display());
+                }
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

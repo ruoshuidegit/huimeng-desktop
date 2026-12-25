@@ -48,6 +48,7 @@ base64 = "0.22"
 tauri = { version = "2", features = ["macos-proxy", "unstable"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
+rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
 tauri-plugin-updater = "~2.12.0"
 serde = { version = "1", features = ["derive"] }
 # 变速曲线和浮点参数重新加载后须保持同一渲染指纹。

@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
-use tauri::webview::{DownloadEvent, PageLoadEvent, WebviewBuilder};
+use tauri::webview::{PageLoadEvent, WebviewBuilder};
 use tauri::window::WindowBuilder;
 use tauri::{
     LogicalPosition, LogicalSize, Manager, PhysicalSize, Rect, Webview, WebviewUrl, Window,
 };
 
 use crate::proxy::ProxySettings;
-use crate::{app_locale, archive_destination, archive_dir, is_local_settings_url, proxy_error};
+use crate::{app_locale, handle_cloud_download_event, is_local_settings_url, proxy_error};
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "windows_menu_theme.rs"]
@@ -106,8 +106,8 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
         if let Some(url) = proxy_url {
             cloud_builder = cloud_builder.proxy_url(url);
         }
-        let directory = archive_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
         let page_load_app = app.clone();
+        let download_app = app.clone();
         let cloud = window.add_child(
             cloud_builder
                 .on_page_load(move |_webview, payload| {
@@ -118,21 +118,7 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
                         });
                     }
                 })
-                .on_download(move |_webview, event| match event {
-                DownloadEvent::Requested { url, destination } => {
-                    *destination = archive_destination(url.as_str(), &directory);
-                    true
-                }
-                DownloadEvent::Finished { path, success, .. } => {
-                    if success {
-                        if let Some(path) = path {
-                            println!("[archive] saved: {}", path.display());
-                        }
-                    }
-                    true
-                }
-                _ => true,
-            }),
+                .on_download(move |_webview, event| handle_cloud_download_event(&download_app, event)),
             LogicalPosition::new(0.0, bounds.chrome_height),
             LogicalSize::new(bounds.width, bounds.cloud_height),
         )?;
