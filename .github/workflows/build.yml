@@ -173,14 +173,16 @@ jobs:
             if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
               MAC_IDENTITY="$APPLE_SIGNING_IDENTITY"
               npm run tauri build -- --target "$RUST_TARGET" \
-                --no-default-features --features "$BUILD_FEATURES" \
-                --config "{\"bundle\":{\"macOS\":{\"signingIdentity\":\"$MAC_IDENTITY\",\"entitlements\":\"entitlements.plist\",\"hardenedRuntime\":true}}}"
+                --features "$BUILD_FEATURES" \
+                --config "{\"bundle\":{\"macOS\":{\"signingIdentity\":\"$MAC_IDENTITY\",\"entitlements\":\"entitlements.plist\",\"hardenedRuntime\":true}}}" \
+                -- --no-default-features
               # 正式证书接入后取消下方注释以执行 Apple 公证与票据装订：
               # xcrun notarytool submit ... --wait && xcrun stapler staple ...
             else
               npm run tauri build -- --target "$RUST_TARGET" \
-                --no-default-features --features "$BUILD_FEATURES" \
-                --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
+                --features "$BUILD_FEATURES" \
+                --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' \
+                -- --no-default-features
             fi
             codesign --verify --deep --strict src-tauri/target/"$RUST_TARGET"/release/bundle/macos/*.app
             python scripts/security/audit-release-binary.py \
@@ -188,7 +190,7 @@ jobs:
               --bundle-dir "src-tauri/target/$RUST_TARGET/release/bundle/macos"
           else
             # 取得 Windows Authenticode OV/EV 证书后在此解包 WINDOWS_CERT_PFX 并接入 signtool + RFC3161 时间戳签名。
-            npm run tauri build -- --no-default-features --features "$BUILD_FEATURES" --bundles nsis
+            npm run tauri build -- --features "$BUILD_FEATURES" --bundles nsis -- --no-default-features
             python scripts/security/audit-release-binary.py \
               --binary "src-tauri/target/release/huimeng-desktop.exe" \
               --bundle-dir "src-tauri/target/release/bundle/nsis"
