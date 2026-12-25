@@ -55,6 +55,20 @@ export function bindTimelineGestures(
     if (event.defaultPrevented || event.altKey) return;
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? port.clientWidth : 1;
     const delta = event.deltaY * unit;
+    const deltaX = event.deltaX * unit;
+    if (event.shiftKey) {
+      // macOS 会将 Shift + 滚轮转为 deltaX，Windows/Linux 保留 deltaY。
+      const pan = delta || deltaX;
+      if (!pan) return;
+      if (target && target.zoom !== zoom) {
+        event.preventDefault();
+        target = { ...target, left: Math.max(0, target.left + pan) };
+      } else if (port.scrollWidth > port.clientWidth) {
+        event.preventDefault();
+        port.scrollLeft += pan;
+      }
+      return;
+    }
     if (event.ctrlKey || event.metaKey) {
       // Chromium 也会将触控板捏合派发为带 Ctrl 的滚轮事件。
       event.preventDefault();
@@ -63,15 +77,12 @@ export function bindTimelineGestures(
       apply(zoomAt(read(), factor, localX(event.clientX)));
       return;
     }
-    // 横向手势保留原生惯性。全片已可见时，纵向滚动仍能查看下方音轨。
+    // 横向触控板手势保留原生惯性；普通纵向滚轮直接以指针为中心缩放。
     if (!delta || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-    if (target && target.zoom !== zoom) {
-      event.preventDefault();
-      target = { ...target, left: Math.max(0, target.left + delta) };
-    } else if (port.scrollWidth > port.clientWidth) {
-      event.preventDefault();
-      port.scrollLeft += delta;
-    }
+    event.preventDefault();
+    if (pinch) return;
+    const factor = Math.exp(Math.max(-0.3, Math.min(0.3, -delta * 0.003)));
+    apply(zoomAt(read(), factor, localX(event.clientX)));
   }, options);
 
   return {
@@ -88,4 +99,21 @@ export function bindTimelineGestures(
     },
     dispose: () => controller.abort(),
   };
+}
+
+export function computeAutoTracksHeightPx(
+  groupHeight: number,
+  toolbarHeight: number,
+  canvasHeight: number,
+  minRatio = 0.16,
+  maxRatio = 0.48,
+): number | null {
+  if (!Number.isFinite(groupHeight) || groupHeight < 300) return null;
+  if (!Number.isFinite(toolbarHeight) || !Number.isFinite(canvasHeight)) return null;
+  if (toolbarHeight <= 0 || canvasHeight <= 0) return null;
+  // 留 10px 给放大后的横向滚动条与上下边框，避免缩放时额外冒出纵向滚动条。
+  const neededPx = Math.ceil(toolbarHeight + canvasHeight + 10);
+  const minPx = Math.max(150, Math.ceil(groupHeight * minRatio));
+  const maxPx = Math.max(minPx, Math.floor(groupHeight * maxRatio));
+  return Math.max(minPx, Math.min(neededPx, maxPx));
 }

@@ -1087,7 +1087,7 @@
 }
 .hm-tl-header-cell small { margin-left: auto; color: #8994aa; font-size: 10px; font-weight: 500; }
 .hm-tl-header-cell svg { color: var(--hm-channel); }
-.hm-tl-scroll { min-width: 0; overflow-anchor: none; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.hm-tl-scroll { align-self: stretch; min-width: 0; overflow-anchor: none; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
 .hm-tl-canvas { position: relative; overflow: clip; }
 .hm-tl-ruler {
   position: relative; height: var(--hm-ruler); background: var(--hm-surface-2);

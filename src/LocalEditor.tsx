@@ -1165,8 +1165,22 @@ export default function LocalEditor() {
   }, []);
 
   useEffect(() => {
+    let active = true;
     void loadBootstrap();
     void refreshScoreStatus();
+    void invoke<CloudAuthStatus>("editor_cloud_auth_status", { verify: false })
+      .then((status) => {
+        if (active) setCloudAuth(status);
+      })
+      .catch(() => {});
+    const unlistenAuthPromise = listen<CloudAuthStatus>("cloud-auth-changed", (event) => {
+      if (!active) return;
+      setCloudAuth(event.payload);
+      void refreshScoreStatus();
+      if (event.payload?.logged_in) {
+        void invoke("editor_entitlement_refresh").catch(() => {});
+      }
+    });
     const unlistenPromise = listen<{
       project_path: string | null;
       project: ProjectFile | null;
@@ -1203,6 +1217,8 @@ export default function LocalEditor() {
       },
     );
     return () => {
+      active = false;
+      void unlistenAuthPromise.then((unlisten) => unlisten());
       void unlistenPromise.then((unlisten) => unlisten());
     };
   }, [loadBootstrap, refreshScoreStatus, refreshProjects, notifyOk]);
@@ -4013,6 +4029,7 @@ export default function LocalEditor() {
       <EditorLayout
         storageScope="desktop"
         previewExpanded={previewExpanded}
+        timelineFolded={timelineFolded}
         focusProperties={rightTab === "inspector" ? 1 : 0}
         assets={
         /* LEFT DOCK: 顶部 5 格（图标 + 2 字中文）+ 紧凑二级切换条 */
@@ -6305,7 +6322,7 @@ export default function LocalEditor() {
               title="对齐相邻切点、字幕和播放头，不自动合拢空隙 · 按 Alt 临时关闭" onClick={() => setSnapEnabled((v) => !v)}>
               <Icon name="magnet" size={15} />吸附
             </button>
-            <output className="hm-zoom-value" title="滚轮横移 · ⌘ / Ctrl + 滚轮或双指捏合缩放">{Math.round(tlZoom * 100)}%</output>
+            <output className="hm-zoom-value" title="滚轮或双指捏合缩放 · Shift + 滚轮横移 · Alt + 滚轮上下滚动轨道">{Math.round(tlZoom * 100)}%</output>
             <button
               type="button"
               className="hm-btn hm-btn-ghost hm-btn-sm"
@@ -6321,7 +6338,7 @@ export default function LocalEditor() {
               style={{ "--progress": (tlZoom - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM) * 100 + "%" } as CSSProperties}
               aria-label="时间轴缩放"
               aria-valuetext={Math.round(tlZoom * 100) + "%"}
-              title="在时间轴上按住 ⌘ / Ctrl 滚动或双指捏合缩放"
+              title="在轨道区滚轮或双指捏合缩放 · Shift + 滚轮横移"
               min={MIN_ZOOM}
               max={MAX_ZOOM}
               step={0.01}

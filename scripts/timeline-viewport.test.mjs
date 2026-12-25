@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bindTimelineGestures } from "../src/timelineViewport.ts";
+import { bindTimelineGestures, computeAutoTracksHeightPx } from "../src/timelineViewport.ts";
 
 function fixture(zoom = 1, left = 0) {
   const port = Object.assign(new EventTarget(), {
@@ -26,25 +26,39 @@ function fixture(zoom = 1, left = 0) {
   return { port, send, wheel, commit, gestures };
 }
 
-test("普通滚轮横移，横向触控板保留原生滚动，适配时可上下查看轨道", () => {
-  assert.equal(fixture().wheel(40), false);
+test("普通纵向滚轮直接以指针为中心缩放，横向滑动与 Alt+滚轮保留原生滚动", () => {
+  const base = fixture(1, 0);
+  assert.equal(base.wheel(40, { altKey: true }), false);
+  assert.equal(base.commit(), 1);
+  assert.equal(base.wheel(2, { deltaX: 22 }), false);
+  assert.equal(base.commit(), 1);
+  assert.equal(base.wheel(-80), true);
+  const zoomed = base.commit();
+  assert.ok(zoomed > 1);
+  assert.equal(base.port.scrollLeft, Math.round(400 * (zoomed - 1)));
+  assert.equal(base.wheel(80), true);
+  assert.equal(base.commit(), 1);
+  assert.equal(base.port.scrollLeft, 0);
+
   const { port, wheel, commit, gestures } = fixture(3, 20);
-  assert.equal(wheel(3, { deltaMode: 1 }), true);
+  assert.equal(wheel(3, { shiftKey: true, deltaMode: 1 }), true);
   assert.equal(port.scrollLeft, 68);
-  assert.equal(wheel(-20), true);
+  assert.equal(wheel(0, { shiftKey: true, deltaX: -20 }), true);
   assert.equal(port.scrollLeft, 48);
   assert.equal(wheel(2, { deltaX: 22 }), false);
+  assert.equal(wheel(40, { altKey: true }), false);
   assert.equal(commit(), 3);
   gestures.dispose();
+  assert.equal(wheel(-100), false);
   assert.equal(wheel(-100, { ctrlKey: true }), false);
-  assert.equal(wheel(20), false);
+  assert.equal(wheel(20, { shiftKey: true }), false);
 });
 
-test("同帧多次缩放以指针下的时间点为准，紧随的滚动仍生效", () => {
+test("同帧多次缩放以指针下的时间点为准，紧随的 Shift+滚轮横移仍生效", () => {
   const { port, wheel, commit } = fixture();
-  assert.equal(wheel(-80, { metaKey: true }), true);
+  assert.equal(wheel(-80), true);
   assert.equal(wheel(-80, { ctrlKey: true }), true);
-  wheel(40);
+  assert.equal(wheel(40, { shiftKey: true }), true);
   const zoom = commit();
   assert.ok(zoom > 1);
   assert.equal(port.scrollLeft, Math.round(400 * (zoom - 1) + 40));
@@ -55,12 +69,12 @@ test("同帧多次缩放以指针下的时间点为准，紧随的滚动仍生�
   }
 });
 
-test("达到 600% 后横移再缩小，不使用旧偏移，缩至 100% 时回到开头", () => {
+test("达到 600% 后 Shift+滚轮横移再缩小，不使用旧偏移，缩至 100% 时回到开头", () => {
   const { port, wheel, commit } = fixture(6, 2100);
   wheel(-100, { metaKey: true });
   assert.equal(commit(), 6);
-  wheel(300);
-  wheel(100, { metaKey: true });
+  assert.equal(wheel(300, { shiftKey: true }), true);
+  wheel(100);
   const zoom = commit();
   assert.ok(zoom < 6);
   assert.equal(port.scrollLeft, Math.round((2400 + 400) * zoom / 6 - 400));
@@ -84,4 +98,18 @@ test("WebKit 捏合按起始比例缩放，忽略同一手势的重复滚轮，�
   wheel(-60, { ctrlKey: true });
   const zoom = commit();
   assert.equal(port.scrollLeft, Math.round(600 * zoom / 2 - 400));
+});
+
+test("computeAutoTracksHeightPx 按实际轨道高度贴合并受上下限保护", () => {
+  // 常规 5 轨标准窗高：紧贴内容不留大片黑空（明显小于旧 42%）
+  assert.equal(computeAutoTracksHeightPx(870, 42, 229), 281);
+  // 4 轨大屏：按实际轨道高度收拢到约 19%
+  assert.equal(computeAutoTracksHeightPx(1340, 42, 205), 257);
+  // 多轨上限夹紧至 48%
+  assert.equal(computeAutoTracksHeightPx(900, 42, 480), 432);
+  // 下限保护与非法/过小尺寸保护
+  assert.equal(computeAutoTracksHeightPx(1000, 42, 80), 160);
+  assert.equal(computeAutoTracksHeightPx(280, 42, 200), null);
+  assert.equal(computeAutoTracksHeightPx(800, 0, 200), null);
+  assert.equal(computeAutoTracksHeightPx(800, 42, 0), null);
 });

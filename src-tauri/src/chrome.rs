@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use tauri::webview::{DownloadEvent, WebviewBuilder};
+use tauri::webview::{DownloadEvent, PageLoadEvent, WebviewBuilder};
 use tauri::window::WindowBuilder;
 use tauri::{
     LogicalPosition, LogicalSize, Manager, PhysicalSize, Rect, Webview, WebviewUrl, Window,
@@ -13,7 +13,7 @@ use crate::{app_locale, archive_destination, archive_dir, is_local_settings_url,
 mod windows_menu_theme;
 
 pub const CHROME_WEBVIEW: &str = "desktop-chrome";
-const CLOUD_WEBVIEW: &str = "cloud";
+pub const CLOUD_WEBVIEW: &str = "cloud";
 const CHROME_HEIGHT: f64 = 44.0;
 
 #[derive(Debug, PartialEq)]
@@ -98,16 +98,27 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
             LogicalSize::new(bounds.width, bounds.chrome_height),
         )?;
 
+        let entry_url = crate::sso_bridge::cloud_entry_url();
         let mut cloud_builder = WebviewBuilder::new(
             CLOUD_WEBVIEW,
-            WebviewUrl::External(crate::CLOUD_URL.parse().expect("valid cloud url")),
+            WebviewUrl::External(entry_url.parse().expect("valid cloud url")),
         );
         if let Some(url) = proxy_url {
             cloud_builder = cloud_builder.proxy_url(url);
         }
         let directory = archive_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let page_load_app = app.clone();
         let cloud = window.add_child(
-            cloud_builder.on_download(move |_webview, event| match event {
+            cloud_builder
+                .on_page_load(move |_webview, payload| {
+                    if matches!(payload.event(), PageLoadEvent::Finished) {
+                        let handle = page_load_app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::sso_bridge::reconcile_now(handle).await;
+                        });
+                    }
+                })
+                .on_download(move |_webview, event| match event {
                 DownloadEvent::Requested { url, destination } => {
                     *destination = archive_destination(url.as_str(), &directory);
                     true
@@ -126,6 +137,7 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
             LogicalSize::new(bounds.width, bounds.cloud_height),
         )?;
         let resize_window = window.clone();
+        let focus_app = app.clone();
         window.on_window_event(move |event| {
             let result = match event {
                 tauri::WindowEvent::Resized(size) => resize_window
@@ -136,6 +148,13 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
                     new_inner_size,
                     ..
                 } => update_layout(&resize_window, *new_inner_size, *scale_factor),
+                tauri::WindowEvent::Focused(true) => {
+                    let handle = focus_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::sso_bridge::reconcile_now(handle).await;
+                    });
+                    Ok(())
+                }
                 _ => Ok(()),
             };
             if let Err(error) = result {

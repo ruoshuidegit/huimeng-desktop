@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Icon } from "./EditorIcon";
 import { formatSecurityErrorHint } from "./cloudPullModel";
 import { publicErr } from "./editorTools";
@@ -35,7 +36,13 @@ export function ScriptPanel(props: Props) {
         if (alive) setCloudLoggedIn(Boolean(st?.logged_in));
       })
       .catch(() => {});
-    return () => { alive = false; };
+    const unlistenPromise = listen<{ logged_in?: boolean }>("cloud-auth-changed", (event) => {
+      if (alive) setCloudLoggedIn(Boolean(event.payload?.logged_in));
+    });
+    return () => {
+      alive = false;
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
   }, [open]);
   const modePrefix = p?.analysis_source === "cloud" ? "云端导演 · " : cloudLoggedIn ? "云端导演 · " : "Codex · ";
   return <>

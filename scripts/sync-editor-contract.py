@@ -39,11 +39,11 @@ score_actions = re.findall(r"'([^']+)'", m_actions.group(1))
 contract = {
     "layout": {
         "mode": "top-three-bottom-full",
-        "mainContentDefault": "58%",
+        "mainContentDefault": "68%",
         "mainContentMin": "34%",
-        "mainContentMax": "78%",
-        "tracksDefault": "42%",
-        "tracksMin": "22%",
+        "mainContentMax": "84%",
+        "tracksDefault": "32%",
+        "tracksMin": "16%",
         "tracksMax": "66%",
         "toolsDefault": "22%",
         "toolsMinPx": 236,

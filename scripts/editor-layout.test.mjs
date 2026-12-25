@@ -21,7 +21,7 @@ test("split layout and dock panes stretch cleanly to prevent container-type: siz
   assert.match(layoutCss, /\.hm-cut-shell\s*\{[^}]*flex:\s*1\s+1\s+0/);
   assert.match(
     layoutCss,
-    /\.hm-cut-panel-properties\s*\{[^}]*flex:\s*1\s+1\s+0[^}]*width:\s*100%[^}]*height:\s*100%/,
+    /\.hm-cut-panel-properties,\s*\.hm-cut-tracks-host\s*\{[^}]*flex:\s*1\s+1\s+0[^}]*width:\s*100%[^}]*height:\s*100%/,
   );
   assert.match(
     layoutCss,
@@ -32,6 +32,7 @@ test("split layout and dock panes stretch cleanly to prevent container-type: siz
     /\.hm-dock,\s*\.hm-monitor-pane,\s*\.hm-timeline-dock\s*\{[^}]*flex:\s*1\s+1\s+0;\s*width:\s*100%;\s*height:\s*100%;/,
   );
   assert.match(localCss, /\.hm-tl-body\s*\{[^}]*flex:\s*1\s+1\s+0;/);
+  assert.match(localCss, /\.hm-tl-scroll\s*\{[^}]*align-self:\s*stretch;/);
 });
 
 test("expanded preview uses fixed overlay and folded timeline shrinks panel cleanly", () => {
@@ -54,8 +55,24 @@ test("left dock shares hm-dock surface class and PlayerControls keeps 3-column s
   const localCss = read("src/LocalEditor.css");
 
   assert.match(localTsx, /<aside className="hm-dock hm-left-dock"/);
+  assert.match(localTsx, /timelineFolded=\{timelineFolded\}/);
   assert.match(panelsTsx, /const hasExtras = Boolean\(/);
   assert.match(panelsTsx, /className="hm-clock-group"/);
   assert.match(localCss, /\.hm-clock-group\s*\{/);
   assert.match(localCss, /\.hm-transport-bar\s*\{[^}]*container-type:\s*inline-size;/);
+});
+
+test("editor contract tightens default tracks height and EditorLayout enables auto-fit", () => {
+  const contract = JSON.parse(read("src/editorContract.json"));
+  const layoutTsx = read("src/EditorLayout.tsx");
+  const layoutCss = read("src/EditorLayout.css");
+
+  assert.equal(contract.layout.mainContentDefault, "68%");
+  assert.equal(contract.layout.tracksDefault, "32%");
+  assert.equal(contract.layout.tracksMin, "16%");
+  assert.match(layoutTsx, /\busePanelRef\b/);
+  assert.match(layoutTsx, /\bcomputeAutoTracksHeightPx\b/);
+  assert.match(layoutTsx, /\bisUserInteraction\b/);
+  assert.match(layoutTsx, /className="hm-cut-tracks-host"/);
+  assert.match(layoutCss, /\.hm-cut-tracks-host\s*\{/);
 });

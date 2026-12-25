@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import logo from "./assets/huimeng.png";
 import studioPromoPreview from "./assets/tapxflow-studio-preview.jpg";
 import type { DesktopLocale } from "./i18n";
@@ -170,8 +171,19 @@ export default function ProjectHub({
           setCloudAuth({ logged_in: false, base_url: "https://tapxflow.com", user: null });
         }
       });
+    const unlistenPromise = listen<CloudAuthStatus>("cloud-auth-changed", (event) => {
+      if (!active) return;
+      authVersionRef.current += 1;
+      setCloudAuth(event.payload);
+      setDubRefreshSeq((n) => n + 1);
+      onCloudAuthChangeRef.current?.(event.payload);
+      if (event.payload?.logged_in) {
+        void invoke("editor_entitlement_refresh").catch(() => {});
+      }
+    });
     return () => {
       active = false;
+      void unlistenPromise.then((unlisten) => unlisten());
     };
   }, []);
 

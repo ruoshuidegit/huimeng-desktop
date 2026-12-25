@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 #[cfg(not(target_os = "windows"))]
-use tauri::webview::DownloadEvent;
+use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
@@ -20,6 +20,7 @@ mod macos_chrome;
 mod menu;
 mod proxy;
 pub mod security;
+pub mod sso_bridge;
 mod updater;
 use locale::DesktopLocale;
 use proxy::ProxySettings;
@@ -174,10 +175,19 @@ fn show_proxy_settings(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 pub fn show_local_editor(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let editor_only = cfg!(feature = "editor-only");
     if let Some(window) = app.get_webview_window(LOCAL_EDITOR_WINDOW) {
         window.show()?;
         window.unminimize()?;
-        return window.set_focus();
+        window.set_focus()?;
+        sso_bridge::emit_cloud_auth_changed(app, &editor_core::cloud::current_cloud_auth_status_local());
+        if !editor_only {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                sso_bridge::reconcile_now(handle).await;
+            });
+        }
+        return Ok(());
     }
     let builder = WebviewWindowBuilder::new(
         app,
@@ -198,6 +208,27 @@ pub fn show_local_editor(app: &tauri::AppHandle) -> tauri::Result<()> {
             .join("local-editor-webview"),
     );
     let window = builder.build()?;
+    let focus_app = app.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(true) = event {
+            sso_bridge::emit_cloud_auth_changed(
+                &focus_app,
+                &editor_core::cloud::current_cloud_auth_status_local(),
+            );
+            if !editor_only {
+                let handle = focus_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    sso_bridge::reconcile_now(handle).await;
+                });
+            }
+        }
+    });
+    if !editor_only {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            sso_bridge::reconcile_now(handle).await;
+        });
+    }
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
@@ -234,10 +265,11 @@ fn build_main_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result
 
 #[cfg(not(target_os = "windows"))]
 fn build_main_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<(), String> {
+    let entry_url = sso_bridge::cloud_entry_url();
     let mut builder = WebviewWindowBuilder::new(
         app,
         "main",
-        WebviewUrl::External(CLOUD_URL.parse().expect("valid cloud url")),
+        WebviewUrl::External(entry_url.parse().expect("valid cloud url")),
     )
     .title(app_locale(app).text("慧梦桌面端", "Huimeng"))
     .inner_size(1440.0, 900.0);
@@ -248,7 +280,17 @@ fn build_main_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result
         builder = builder.proxy_url(url);
     }
     let dir = archive_dir().unwrap_or_else(|| PathBuf::from("."));
+    let page_load_app = app.clone();
+    let focus_app = app.clone();
     builder
+        .on_page_load(move |_webview, payload| {
+            if matches!(payload.event(), PageLoadEvent::Finished) {
+                let handle = page_load_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    sso_bridge::reconcile_now(handle).await;
+                });
+            }
+        })
         .on_download(move |_webview, event| match event {
             DownloadEvent::Requested { url, destination } => {
                 *destination = archive_destination(url.as_str(), &dir);
@@ -266,6 +308,14 @@ fn build_main_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result
         })
         .build()
         .and_then(|window| {
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::Focused(true) = event {
+                    let handle = focus_app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        sso_bridge::reconcile_now(handle).await;
+                    });
+                }
+            });
             #[cfg(target_os = "macos")]
             window.with_webview(|webview| {
                 use objc2_app_kit::NSWindow;
@@ -332,6 +382,7 @@ pub fn run() {
         .manage(locale)
         .manage(ProxySettingsLock::default())
         .manage(editor_bridge::CloudPullCancelState::default())
+        .manage(sso_bridge::SsoBridgeState::default())
         .manage(updater::UpdaterState::default())
         .invoke_handler(tauri::generate_handler![
             get_desktop_locale,
@@ -569,6 +620,7 @@ pub fn run() {
                         app.manage(settings.clone());
                         let handle = app.handle().clone();
                         let locale = app_locale(&handle);
+                        sso_bridge::start_watcher(handle.clone());
                         tauri::async_runtime::spawn(async move {
                             updater::check(handle, settings, locale, false).await;
                         });

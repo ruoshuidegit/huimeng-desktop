@@ -29,6 +29,7 @@ pub const DEFAULT_CLOUD_BASE_URL: &str = "https://tapxflow.com";
 const CLOUD_USER_AGENT: &str = concat!("HuimengEditor/", env!("CARGO_PKG_VERSION"));
 const SESSION_FILE_NAME: &str = "cloud-session.enc";
 const LEGACY_SESSION_FILE_NAME: &str = "cloud-session.json";
+const SSO_SYNC_STATE_FILE_NAME: &str = "sso-sync-state.json";
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const CONNECT_TIMEOUT_SECS: u64 = 15;
 const API_TIMEOUT_SECS: u64 = 30;
@@ -584,6 +585,30 @@ pub struct CloudAuthStatus {
     pub user: Option<CloudUser>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SsoLogoutMarker {
+    pub logged_out_at_ms: i64,
+    pub logged_out_user_id: i64,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopSessionSummary {
+    pub base_url: String,
+    pub user_id: i64,
+    pub username: String,
+    pub saved_at: String,
+    pub saved_at_ms: i64,
+    pub has_device_secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopSsoTicketResult {
+    pub ticket: String,
+    pub user_id: i64,
+    pub base_url: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -1000,6 +1025,105 @@ fn clear_session_at(path: &Path) {
     }
 }
 
+fn sso_logout_marker_path_for(session_path: &Path) -> PathBuf {
+    session_path.with_file_name(SSO_SYNC_STATE_FILE_NAME)
+}
+
+fn now_unix_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+pub fn is_valid_sso_ticket(raw: &str) -> bool {
+    let clean = raw.trim();
+    clean.starts_with("hm_sso_")
+        && (24..=256).contains(&clean.len())
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn save_sso_logout_marker_at(session_path: &Path, user_id: i64, base_url: &str) {
+    let marker = SsoLogoutMarker {
+        logged_out_at_ms: now_unix_ms(),
+        logged_out_user_id: user_id,
+        base_url: base_url.to_string(),
+    };
+    let path = sso_logout_marker_path_for(session_path);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(&marker) {
+        let _ = fs::write(&path, text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn clear_sso_logout_marker_at(session_path: &Path) {
+    let path = sso_logout_marker_path_for(session_path);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn load_sso_logout_marker() -> Option<SsoLogoutMarker> {
+    let session_path = cloud_session_path().ok()?;
+    load_sso_logout_marker_at(&session_path)
+}
+
+fn load_sso_logout_marker_at(session_path: &Path) -> Option<SsoLogoutMarker> {
+    let raw = fs::read_to_string(sso_logout_marker_path_for(session_path)).ok()?;
+    serde_json::from_str::<SsoLogoutMarker>(&raw).ok()
+}
+
+pub fn current_desktop_session_summary() -> Option<DesktopSessionSummary> {
+    let session_path = cloud_session_path().ok()?;
+    desktop_session_summary_at(&session_path)
+}
+
+fn desktop_session_summary_at(session_path: &Path) -> Option<DesktopSessionSummary> {
+    let session = load_session_from(session_path)?;
+    let saved_at_ms = chrono::DateTime::parse_from_rfc3339(&session.saved_at)
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(0);
+    Some(DesktopSessionSummary {
+        base_url: session.base_url,
+        user_id: session.user.id,
+        username: session.user.username,
+        saved_at: session.saved_at,
+        saved_at_ms,
+        has_device_secret: session
+            .device_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && session
+                .device_id_hash
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+    })
+}
+
+pub fn current_cloud_auth_status_local() -> CloudAuthStatus {
+    let Ok(path) = cloud_session_path() else {
+        return CloudAuthStatus {
+            logged_in: false,
+            base_url: DEFAULT_CLOUD_BASE_URL.to_string(),
+            user: None,
+        };
+    };
+    match load_session_from(&path) {
+        Some(session) => auth_status_from_session(&session),
+        None => CloudAuthStatus {
+            logged_in: false,
+            base_url: DEFAULT_CLOUD_BASE_URL.to_string(),
+            user: None,
+        },
+    }
+}
+
 fn extract_api_error_message(body: &[u8], status: StatusCode, fallback: &str) -> String {
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
         if let Some(detail) = v.get("detail").and_then(Value::as_str) {
@@ -1122,6 +1246,7 @@ async fn login_with_password_at(
             device_secret: token.device_secret,
         };
         save_session_atomic(session_path, &session)?;
+        clear_sso_logout_marker_at(session_path);
         return Ok(auth_status_from_session(&session));
     }
 
@@ -1166,6 +1291,7 @@ async fn login_with_password_at(
         device_secret: None,
     };
     save_session_atomic(session_path, &session)?;
+    clear_sso_logout_marker_at(session_path);
     Ok(auth_status_from_session(&session))
 }
 
@@ -1280,6 +1406,7 @@ async fn login_with_email_code_at(
             device_secret: token.device_secret,
         };
         save_session_atomic(session_path, &session)?;
+        clear_sso_logout_marker_at(session_path);
         return Ok(auth_status_from_session(&session));
     }
 
@@ -1322,6 +1449,7 @@ async fn login_with_email_code_at(
         device_secret: None,
     };
     save_session_atomic(session_path, &session)?;
+    clear_sso_logout_marker_at(session_path);
     Ok(auth_status_from_session(&session))
 }
 
@@ -1540,6 +1668,40 @@ pub async fn cloud_login_email_code(
 }
 
 pub fn cloud_logout() -> Result<CloudAuthStatus, EditorError> {
+    cloud_logout_with_prev().map(|(status, _, _)| status)
+}
+
+pub fn cloud_logout_with_prev() -> Result<(CloudAuthStatus, Option<i64>, String), EditorError> {
+    let path = cloud_session_path()?;
+    cloud_logout_with_prev_at(&path)
+}
+
+fn cloud_logout_with_prev_at(
+    path: &Path,
+) -> Result<(CloudAuthStatus, Option<i64>, String), EditorError> {
+    let prev = load_session_from(path);
+    let last_base = prev
+        .as_ref()
+        .map(|s| s.base_url.clone())
+        .unwrap_or_else(|| DEFAULT_CLOUD_BASE_URL.to_string());
+    let prev_uid = prev.as_ref().map(|s| s.user.id);
+    if let Some(uid) = prev_uid {
+        save_sso_logout_marker_at(path, uid, &last_base);
+    }
+    clear_session_at(path);
+    super::entitlement::clear_signed_lease();
+    Ok((
+        CloudAuthStatus {
+            logged_in: false,
+            base_url: last_base.clone(),
+            user: None,
+        },
+        prev_uid,
+        last_base,
+    ))
+}
+
+pub fn cloud_logout_local_only() -> Result<CloudAuthStatus, EditorError> {
     let path = cloud_session_path()?;
     let last_base = load_session_from(&path)
         .map(|s| s.base_url)
@@ -1551,6 +1713,203 @@ pub fn cloud_logout() -> Result<CloudAuthStatus, EditorError> {
         base_url: last_base,
         user: None,
     })
+}
+
+pub async fn cloud_mint_web_sso_ticket(
+    proxy_url: Option<Url>,
+) -> Result<DesktopSsoTicketResult, EditorError> {
+    let session_path = cloud_session_path()?;
+    mint_web_sso_ticket_at(&session_path, proxy_url.as_ref()).await
+}
+
+async fn mint_web_sso_ticket_at(
+    session_path: &Path,
+    proxy_url: Option<&Url>,
+) -> Result<DesktopSsoTicketResult, EditorError> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    let mut session = load_session_from(session_path)
+        .ok_or_else(|| EditorError::new("AUTH_REQUIRED", 401, "请先登录慧梦云端账号"))?;
+    let dev_secret_b64 = session
+        .device_secret
+        .as_deref()
+        .ok_or_else(|| EditorError::new("DEVICE_AUTH_REQUIRED", 401, "缺少设备会话密钥"))?;
+    let dev_secret = STANDARD
+        .decode(dev_secret_b64)
+        .map_err(|_| EditorError::new("DEVICE_AUTH_REQUIRED", 401, "设备会话密钥损坏"))?;
+    let dev_hash = session
+        .device_id_hash
+        .clone()
+        .unwrap_or_else(super::entitlement::current_device_id_hash);
+    let ticket_path = hm_security_core::hm_obf!("/api/v1/desktop/auth/sso-ticket");
+    let path = ticket_path.as_str();
+    let body_bytes = serde_json::to_vec(&json!({ "direction": "desktop_to_web" }))
+        .map_err(|_| EditorError::io_error("构造跨端同步请求失败"))?;
+    let url = format!("{}{}", session.base_url, path);
+    let client = build_http_client(&url, proxy_url, API_TIMEOUT_SECS)?;
+
+    for attempt in 0..2 {
+        let signed_headers = super::entitlement::build_signed_headers(
+            &dev_secret,
+            &dev_hash,
+            env!("CARGO_PKG_VERSION"),
+            "POST",
+            path,
+            &body_bytes,
+        )?;
+        let mut req = client
+            .post(&url)
+            .header(AUTHORIZATION, format!("Bearer {}", session.access_token))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body_bytes.clone());
+        for (k, v) in signed_headers {
+            req = req.header(k, v);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| map_reqwest_error(e, "同步登录态"))?;
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| map_reqwest_error(e, "读取同步票据"))?;
+        if status == StatusCode::NOT_FOUND {
+            return Err(EditorError::new("SSO_UNSUPPORTED", 404, "当前服务端暂不支持跨端免登录"));
+        }
+        if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+            session = refresh_session_at(session_path, &session.access_token, proxy_url).await?;
+            continue;
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            if is_clock_skew_401(&bytes) {
+                return Err(EditorError::new(
+                    "CLOCK_SKEW",
+                    401,
+                    "请求时间超出允许窗口，请校准系统时间后重试",
+                ));
+            }
+            clear_session_at(session_path);
+            super::entitlement::clear_signed_lease();
+            return Err(EditorError::new(
+                "AUTH_EXPIRED",
+                401,
+                "登录状态已过期，请重新登录",
+            ));
+        }
+        if !status.is_success() {
+            return Err(EditorError::new(
+                if status == StatusCode::UPGRADE_REQUIRED {
+                    "CLIENT_UPGRADE_REQUIRED"
+                } else {
+                    "SSO_MINT_FAILED"
+                },
+                status.as_u16(),
+                extract_api_error_message(&bytes, status, "生成跨端同步票据失败"),
+            ));
+        }
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| EditorError::new("INVALID_RESPONSE", 502, "同步票据格式无效"))?;
+        let ticket = val["ticket"].as_str().unwrap_or("").trim().to_string();
+        if !is_valid_sso_ticket(&ticket) {
+            return Err(EditorError::new("INVALID_RESPONSE", 502, "同步票据格式无效"));
+        }
+        let user_id = val["user_id"].as_i64().unwrap_or(session.user.id);
+        return Ok(DesktopSsoTicketResult {
+            ticket,
+            user_id,
+            base_url: session.base_url,
+        });
+    }
+    Err(EditorError::new(
+        "AUTH_EXPIRED",
+        401,
+        "登录状态已过期，请重新登录",
+    ))
+}
+
+pub async fn cloud_exchange_sso_ticket_to_desktop(
+    base_url: String,
+    ticket: String,
+    proxy_url: Option<Url>,
+) -> Result<CloudAuthStatus, EditorError> {
+    let session_path = cloud_session_path()?;
+    exchange_sso_ticket_for_desktop_at(&session_path, &base_url, &ticket, proxy_url.as_ref()).await
+}
+
+async fn exchange_sso_ticket_for_desktop_at(
+    session_path: &Path,
+    base_url: &str,
+    ticket: &str,
+    proxy_url: Option<&Url>,
+) -> Result<CloudAuthStatus, EditorError> {
+    let base = normalize_base_url(base_url)?;
+    let clean_ticket = ticket.trim();
+    if !is_valid_sso_ticket(clean_ticket) {
+        return Err(EditorError::invalid_input("跨端授权票据无效"));
+    }
+    let dev_hash = super::entitlement::current_device_id_hash();
+    let ex_path = hm_security_core::hm_obf!("/api/v1/desktop/auth/sso-exchange-desktop");
+    let endpoint = format!("{base}{}", ex_path.as_str());
+    let client = build_http_client(&endpoint, proxy_url, API_TIMEOUT_SECS)?;
+    let body = serde_json::to_vec(&json!({
+        "ticket": clean_ticket,
+        "device_id_hash": dev_hash,
+        "platform": super::entitlement::current_platform_label(),
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "device_name": std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "Desktop".into()),
+    }))
+    .map_err(|_| EditorError::invalid_input("构造跨端登录请求失败"))?;
+    let resp = client
+        .post(&endpoint)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| map_reqwest_error(e, "同步登录"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| map_reqwest_error(e, "读取同步登录响应"))?;
+    if status == StatusCode::NOT_FOUND {
+        return Err(EditorError::new("SSO_UNSUPPORTED", 404, "当前服务端暂不支持跨端免登录"));
+    }
+    if !status.is_success() {
+        let code = if status == StatusCode::UPGRADE_REQUIRED {
+            "CLIENT_UPGRADE_REQUIRED"
+        } else if status == StatusCode::FORBIDDEN {
+            "DEVICE_LIMIT_EXCEEDED"
+        } else if status == StatusCode::UNAUTHORIZED {
+            "AUTH_EXPIRED"
+        } else {
+            "REQUEST_FAILED"
+        };
+        return Err(EditorError::new(
+            code,
+            status.as_u16(),
+            extract_api_error_message(&bytes, status, "跨端同步登录失败"),
+        ));
+    }
+    let token: DesktopTokenResponse = serde_json::from_slice(&bytes)
+        .map_err(|_| EditorError::new("INVALID_RESPONSE", 502, "云端登录响应格式异常"))?;
+    if let Some(ts) = token.server_unix_ts {
+        super::entitlement::record_server_clock(ts);
+    }
+    let session = CloudSession {
+        base_url: base,
+        access_token: token.access_token,
+        refresh_token: token.refresh_token,
+        user: token.user,
+        saved_at: now_iso(),
+        device_id: token.device_id,
+        device_id_hash: token.device_id_hash.or(Some(dev_hash)),
+        device_secret: token.device_secret,
+    };
+    save_session_atomic(session_path, &session)?;
+    clear_sso_logout_marker_at(session_path);
+    Ok(auth_status_from_session(&session))
 }
 
 pub fn has_desktop_device_session() -> bool {
@@ -6153,5 +6512,79 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "CLOCK_SKEW");
         assert!(load_session_from(&sess_path).is_some());
+    }
+
+    #[test]
+    fn sso_exchange_mint_and_logout_marker_work_and_never_leak_tokens() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+
+        let ticket_d2w = "hm_sso_d2w_1234567890abcdef1234567890";
+        let ticket_w2d = "hm_sso_w2d_fedcba0987654321fedcba0987";
+        let (base_url, _rx) = spawn_mock_server(move |req| {
+            if req.target == "/api/v1/desktop/auth/sso-exchange-desktop" {
+                let body = json!({
+                    "access_token": "jwt_sso_desk",
+                    "refresh_token": "ref_sso_desk",
+                    "token_type": "bearer",
+                    "user": {"id": 7, "username": "ruoshui", "email": "r@example.com"},
+                    "device_id": 21,
+                    "device_id_hash": "sha256:dev21",
+                    "device_secret": STANDARD.encode([3u8; 32]),
+                    "server_unix_ts": 1798191000
+                })
+                .to_string()
+                .into_bytes();
+                return (200, "application/json", vec![], body);
+            }
+            if req.target == "/api/v1/desktop/auth/sso-ticket" {
+                assert!(req.headers.contains_key("x-hm-sig"));
+                let body = json!({
+                    "ticket": ticket_d2w,
+                    "direction": "desktop_to_web",
+                    "user_id": 7,
+                    "expires_in": 60
+                })
+                .to_string()
+                .into_bytes();
+                return (200, "application/json", vec![], body);
+            }
+            (404, "application/json", vec![], b"{}".to_vec())
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let sess_path = cloud_session_path_in(tmp.path());
+        save_sso_logout_marker_at(&sess_path, 7, &base_url);
+        assert!(load_sso_logout_marker_at(&sess_path).is_some());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let status = rt
+            .block_on(exchange_sso_ticket_for_desktop_at(
+                &sess_path,
+                &base_url,
+                ticket_w2d,
+                None,
+            ))
+            .unwrap();
+        assert!(status.logged_in);
+        assert_eq!(status.user.unwrap().id, 7);
+        assert!(load_sso_logout_marker_at(&sess_path).is_none());
+
+        let minted = rt
+            .block_on(mint_web_sso_ticket_at(&sess_path, None))
+            .unwrap();
+        assert_eq!(minted.ticket, ticket_d2w);
+        assert_eq!(minted.user_id, 7);
+
+        let (logged_out, prev_uid, prev_base) = cloud_logout_with_prev_at(&sess_path).unwrap();
+        assert!(!logged_out.logged_in);
+        assert_eq!(prev_uid, Some(7));
+        assert_eq!(prev_base, base_url);
+        let marker = load_sso_logout_marker_at(&sess_path).unwrap();
+        assert_eq!(marker.logged_out_user_id, 7);
+        assert!(marker.logged_out_at_ms > 0);
     }
 }

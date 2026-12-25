@@ -2267,9 +2267,15 @@ pub async fn editor_cloud_login_password(
 ) -> Result<CloudAuthStatus, String> {
     require_editor_window(&window)?;
     let proxy = current_proxy_url(&app);
-    cloud::cloud_login_password(base_url, username, password, proxy)
+    let status = cloud::cloud_login_password(base_url, username, password, proxy)
         .await
-        .map_err(map_editor_err)
+        .map_err(map_editor_err)?;
+    let handle = app.clone();
+    let notify_status = status.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::sso_bridge::notify_desktop_logged_in(handle, notify_status).await;
+    });
+    Ok(status)
 }
 
 #[tauri::command]
@@ -2296,15 +2302,31 @@ pub async fn editor_cloud_login_email_code(
 ) -> Result<CloudAuthStatus, String> {
     require_editor_window(&window)?;
     let proxy = current_proxy_url(&app);
-    cloud::cloud_login_email_code(base_url, email, code, proxy)
+    let status = cloud::cloud_login_email_code(base_url, email, code, proxy)
         .await
-        .map_err(map_editor_err)
+        .map_err(map_editor_err)?;
+    let handle = app.clone();
+    let notify_status = status.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::sso_bridge::notify_desktop_logged_in(handle, notify_status).await;
+    });
+    Ok(status)
 }
 
 #[tauri::command]
-pub async fn editor_cloud_logout(window: WebviewWindow) -> Result<CloudAuthStatus, String> {
+pub async fn editor_cloud_logout(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<CloudAuthStatus, String> {
     require_editor_window(&window)?;
-    cloud::cloud_logout().map_err(map_editor_err)
+    let (status, prev_uid, prev_base) = cloud::cloud_logout_with_prev().map_err(map_editor_err)?;
+    let handle = app.clone();
+    let notify_status = status.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::sso_bridge::notify_desktop_logged_out(handle, notify_status, prev_uid, prev_base)
+            .await;
+    });
+    Ok(status)
 }
 
 #[tauri::command]

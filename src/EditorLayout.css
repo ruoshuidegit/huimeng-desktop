@@ -29,7 +29,8 @@
 .hm-cut-panel-tools,
 .hm-cut-panel-player,
 .hm-cut-panel-tracks,
-.hm-cut-panel-properties {
+.hm-cut-panel-properties,
+.hm-cut-tracks-host {
   flex: 1 1 0;
   width: 100%;
   height: 100%;
@@ -113,6 +114,7 @@
 }
 
 .hm-editor-shell.is-folded .hm-cut-panel-tracks,
+.hm-editor-shell.is-folded .hm-cut-tracks-host,
 .hm-editor-shell.is-folded .hm-timeline-dock {
   height: auto;
   flex: 0 0 auto;
