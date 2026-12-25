@@ -179,6 +179,7 @@ jobs:
               # 正式证书接入后取消下方注释以执行 Apple 公证与票据装订：
               # xcrun notarytool submit ... --wait && xcrun stapler staple ...
             else
+              unset APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8
               npm run tauri build -- --target "$RUST_TARGET" \
                 --features "$BUILD_FEATURES" \
                 --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' \
