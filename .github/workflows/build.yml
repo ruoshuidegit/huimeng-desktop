@@ -108,6 +108,24 @@ jobs:
           npm ci
           npm run build
 
+      - name: 安装 FFmpeg（用于媒体单测）
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+            fi
+          else
+            if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+              choco install ffmpeg --no-progress
+            fi
+            if [ -d "/c/ProgramData/chocolatey/bin" ]; then
+              export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+              echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+            fi
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
       - name: Rust 测试
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p hm-security-core

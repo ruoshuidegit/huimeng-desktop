@@ -1864,7 +1864,10 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(picked, fs::canonicalize(&bundled).unwrap());
+        assert_eq!(
+            picked,
+            dunce::simplified(&fs::canonicalize(&bundled).unwrap()).to_path_buf()
+        );
 
         // Commercial mode rejects writable fallback and refuses PATH when manifest hash is set.
         let refused_missing = select_binary_candidate(
