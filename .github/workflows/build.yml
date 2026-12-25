@@ -61,16 +61,12 @@ jobs:
         include:
           - runner: macos-15
             os: macos
-            arch: aarch64
-            rust-target: aarch64-apple-darwin
-          - runner: macos-latest
-            os: macos
-            arch: x86_64
-            rust-target: x86_64-apple-darwin
+            arch: all
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
           - runner: windows-latest
             os: windows
             arch: x64
-            rust-target: ''
+            rust-targets: ''
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -78,7 +74,6 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       VERSION: ${{ needs.metadata.outputs.version }}
-      RUST_TARGET: ${{ matrix.rust-target }}
     steps:
       - uses: actions/checkout@v4
 
@@ -95,7 +90,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust-target }}
+          targets: ${{ matrix.rust-targets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -170,25 +165,27 @@ jobs:
         run: |
           test -n "$TAURI_SIGNING_PRIVATE_KEY" || { echo '缺少更新签名密钥'; exit 1; }
           if [ "$RUNNER_OS" = macOS ]; then
-            if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-              MAC_IDENTITY="$APPLE_SIGNING_IDENTITY"
-              npm run tauri build -- --target "$RUST_TARGET" \
-                --features "$BUILD_FEATURES" \
-                --config "{\"bundle\":{\"macOS\":{\"signingIdentity\":\"$MAC_IDENTITY\",\"entitlements\":\"entitlements.plist\",\"hardenedRuntime\":true}}}" \
-                -- --no-default-features
-              # 正式证书接入后取消下方注释以执行 Apple 公证与票据装订：
-              # xcrun notarytool submit ... --wait && xcrun stapler staple ...
-            else
-              unset APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8
-              npm run tauri build -- --target "$RUST_TARGET" \
-                --features "$BUILD_FEATURES" \
-                --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' \
-                -- --no-default-features
-            fi
-            codesign --verify --deep --strict src-tauri/target/"$RUST_TARGET"/release/bundle/macos/*.app
-            python scripts/security/audit-release-binary.py \
-              --binary "src-tauri/target/$RUST_TARGET/release/huimeng-desktop" \
-              --bundle-dir "src-tauri/target/$RUST_TARGET/release/bundle/macos"
+            for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+              if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+                MAC_IDENTITY="$APPLE_SIGNING_IDENTITY"
+                npm run tauri build -- --target "$TARGET" \
+                  --features "$BUILD_FEATURES" \
+                  --config "{\"bundle\":{\"macOS\":{\"signingIdentity\":\"$MAC_IDENTITY\",\"entitlements\":\"entitlements.plist\",\"hardenedRuntime\":true}}}" \
+                  -- --no-default-features
+                # 正式证书接入后取消下方注释以执行 Apple 公证与票据装订：
+                # xcrun notarytool submit ... --wait && xcrun stapler staple ...
+              else
+                unset APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8
+                npm run tauri build -- --target "$TARGET" \
+                  --features "$BUILD_FEATURES" \
+                  --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' \
+                  -- --no-default-features
+              fi
+              codesign --verify --deep --strict "src-tauri/target/$TARGET/release/bundle/macos/"*.app
+              python scripts/security/audit-release-binary.py \
+                --binary "src-tauri/target/$TARGET/release/huimeng-desktop" \
+                --bundle-dir "src-tauri/target/$TARGET/release/bundle/macos"
+            done
           else
             # 取得 Windows Authenticode OV/EV 证书后在此解包 WINDOWS_CERT_PFX 并接入 signtool + RFC3161 时间戳签名。
             npm run tauri build -- --features "$BUILD_FEATURES" --bundles nsis -- --no-default-features
@@ -199,9 +196,15 @@ jobs:
 
       - name: 收集正式发布资产
         run: |
-          python scripts/desktop-release.py stage \
-            --version "$VERSION" --platform '${{ matrix.os }}' \
-            --arch '${{ matrix.arch }}' --target "$RUST_TARGET"
+          if [ "$RUNNER_OS" = macOS ]; then
+            python scripts/desktop-release.py stage \
+              --version "$VERSION" --platform macos --arch aarch64 --target aarch64-apple-darwin
+            python scripts/desktop-release.py stage \
+              --version "$VERSION" --platform macos --arch x86_64 --target x86_64-apple-darwin
+          else
+            python scripts/desktop-release.py stage \
+              --version "$VERSION" --platform windows --arch x64 --target ''
+          fi
 
       - name: 上传正式发布资产
         uses: actions/upload-artifact@v4
