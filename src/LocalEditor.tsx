@@ -66,7 +66,7 @@ import {
 import logo from "./assets/huimeng.png";
 import "./LocalEditor.css";
 import {
-  SmartDraftDetail, SmartDraftRanges, SpeedSettings, initialSpeed, polishNotice, smartPlan, speedTitle,
+  SmartDraftDetail, SmartDraftRanges, SpeedSettings, initialSpeed, polishNoticeFor, smartPlan, speedTitle,
   type PolishResult, type SpeedStrategy,
 } from "./SmartPolish";
 import { resolvePolishReceipt } from "./polishReceipt";
@@ -77,6 +77,105 @@ import {
 } from "./TimelineStyle";
 import catalog from "./timelineStyles.json";
 import { formatPullSuccessToast, formatSecurityErrorHint, type CloudPullResult } from "./cloudPullModel";
+
+const DEFAULT_POST_FINISH_CONFIG: PostFinishConfigInput = {
+  targetFps: 30,
+  interpolateMode: "mci",
+  denoiseStrength: 1.2,
+  sharpenAmount: 0.35,
+  writeVerifiedJson: true,
+};
+
+function AudioFinishControls({
+  idPrefix,
+  effectiveMix,
+  onChange,
+}: {
+  idPrefix?: string;
+  effectiveMix: AudioMixSettings;
+  onChange: (patch: Partial<AudioMixSettings>) => void;
+}) {
+  const presetId = idPrefix ? `${idPrefix}-preset` : undefined;
+  const spaceId = idPrefix ? `${idPrefix}-space` : undefined;
+  const lpfId = idPrefix ? `${idPrefix}-lpf` : undefined;
+  return (
+    <>
+      <label className="hm-check-row">
+        <input
+          type="checkbox"
+          checked={effectiveMix.mute_original_audio}
+          onChange={(e) => onChange({ mute_original_audio: e.target.checked })}
+        />
+        <span>静音视频原声</span>
+      </label>
+      <label className="hm-check-row">
+        <input
+          type="checkbox"
+          checked={Boolean(effectiveMix.bgm_seamless_non_overlap)}
+          onChange={(e) => onChange({ bgm_seamless_non_overlap: e.target.checked })}
+        />
+        <span>BGM 零重叠满铺（500–800 ms 淡化 + 下限保护）</span>
+      </label>
+      <label className="hm-field" htmlFor={presetId}>
+        <span>AI 音质精修</span>
+        <select
+          id={presetId}
+          aria-label="AI 音质精修"
+          value={effectiveMix.audio_finish_preset ?? "off"}
+          onChange={(e) =>
+            onChange(
+              e.target.value === "off"
+                ? { audio_finish_preset: null, ambient_bed_lpf_hz: null }
+                : {
+                    audio_finish_preset: e.target.value as
+                      | "gentle_denoise"
+                      | "cinema_vocal",
+                  },
+            )
+          }
+        >
+          <option value="off">关闭（默认）</option>
+          <option value="gentle_denoise">柔和去噪</option>
+          <option value="cinema_vocal">影院人声（DSP 母带）</option>
+        </select>
+      </label>
+      <label className="hm-field" htmlFor={spaceId}>
+        <span>对白空间</span>
+        <select
+          id={spaceId}
+          aria-label="对白空间"
+          value={effectiveMix.dialogue_space_filter ?? "off"}
+          onChange={(e) =>
+            onChange({
+              dialogue_space_filter:
+                e.target.value === "off"
+                  ? null
+                  : (e.target.value as "flashback" | "phone"),
+            })
+          }
+        >
+          <option value="off">默认原声</option>
+          <option value="flashback">回忆滤镜</option>
+          <option value="phone">电话滤镜</option>
+        </select>
+      </label>
+      {effectiveMix.audio_finish_preset && effectiveMix.audio_finish_preset !== "off" && (
+        <label className="hm-field" htmlFor={lpfId}>
+          <span>环境床低通</span>
+          <select
+            id={lpfId}
+            aria-label="环境床低通"
+            value={String(effectiveMix.ambient_bed_lpf_hz ?? 1000)}
+            onChange={(e) => onChange({ ambient_bed_lpf_hz: Number(e.target.value) })}
+          >
+            <option value="1000">标准 &lt;1000Hz</option>
+            <option value="480">静室 &lt;480Hz</option>
+          </select>
+        </label>
+      )}
+    </>
+  );
+}
 
 const ProjectHub = lazy(() => import("./ProjectHub"));
 
@@ -236,6 +335,9 @@ interface RenderReport {
   true_peak_dbtp?: number | null;
   encoder_used: string;
   audit_passed: boolean;
+  mono_phase_warnings?: string[];
+  quiet_hf_hiss_p10_dbfs?: number | null;
+  hf_hiss_warning?: string | null;
 }
 
 interface JianyingExportReport {
@@ -407,6 +509,9 @@ export interface AudioMixSettings {
   bgm_fade_in_ms?: number | null;
   bgm_fade_out_ms?: number | null;
   bgm_floor_db?: number | null;
+  audio_finish_preset?: "off" | "gentle_denoise" | "cinema_vocal" | null;
+  dialogue_space_filter?: "off" | "flashback" | "phone" | null;
+  ambient_bed_lpf_hz?: number | null;
 }
 
 export interface ProjectFile {
@@ -1015,6 +1120,7 @@ export default function LocalEditor() {
   const [scoreProfileId, setScoreProfileId] = useState<string>("auto");
   const [sepMuteOriginal, setSepMuteOriginal] = useState(false);
   const [separationFile, setSeparationFile] = useState<string | null>(null);
+  const [localSepBackfillBed, setLocalSepBackfillBed] = useState<boolean>(true);
   const [sepDryPlan, setSepDryPlan] = useState<{
     chunk_count: number;
     chunks: Array<{ index: number; start_ms: number; end_ms: number }>;
@@ -1027,9 +1133,13 @@ export default function LocalEditor() {
   const [mixPopoverOpen, setMixPopoverOpen] = useState<boolean>(false);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const [lastPostFinish, setLastPostFinish] = useState<VerifiedPostFinishReport | null>(null);
+  const [postFinishConfig, setPostFinishConfig] = useState<PostFinishConfigInput>(
+    DEFAULT_POST_FINISH_CONFIG,
+  );
   const [syncMenuOpen, setSyncMenuOpen] = useState<boolean>(false);
   const [cloudModalOpen, setCloudModalOpen] = useState<boolean>(false);
   const [cloudAuth, setCloudAuth] = useState<CloudAuthStatus | null>(null);
+  const localCodexEnabled = !cloudAuth?.logged_in && bootstrap?.agent_bridge_enabled !== false;
   const [referencedScoreCueIndex, setReferencedScoreCueIndex] = useState<number | null>(null);
   const [smartSplitOpen, setSmartSplitOpen] = useState<boolean>(false);
   const [smartSplitDisabled, setSmartSplitDisabled] = useState<Record<string, boolean>>({});
@@ -1255,6 +1365,10 @@ export default function LocalEditor() {
     setSeparationFile(null);
     setSepDryPlan(null);
     setScorePrompt("");
+    setLastPostFinish(null);
+    setReferencedScoreCueIndex(null);
+    setLightAudioInfo(null);
+    setLocalSepBackfillBed(true);
     fitTimeline();
     setIsPlaying(false);
     setPlayheadMs(0);
@@ -2394,7 +2508,16 @@ export default function LocalEditor() {
           });
         } catch (err) {
           if (currentEditor.current.project?.project_id === project.project_id) {
-            setPolishFailure(formatSecurityErrorHint(publicErr(err, "本次精剪未完成，请检查 Codex 登录及可用额度后重试。")));
+            setPolishFailure(
+              formatSecurityErrorHint(
+                publicErr(
+                  err,
+                  localCodexEnabled
+                    ? "本次精剪未完成，请检查 Codex 登录及可用额度后重试。"
+                    : "本次精剪未完成，请检查登录状态及可用额度后重试。",
+                ),
+              ),
+            );
           }
           throw err;
         }
@@ -2416,8 +2539,11 @@ export default function LocalEditor() {
         }
         setPinnedDraftId(draft?.draft_id ?? null);
         if (!draft) setPolishReport({ ...report, draft: null });
-        const message = res.data.reused ? "已打开同一版草案，未重复调用 Codex" :
-          draft ? "草案已生成，可预览效果或确认应用" : "分析完成，保留当前时间轴";
+        const message = res.data.reused
+          ? localCodexEnabled
+            ? "已打开同一版草案，未重复调用 Codex"
+            : "已打开同一版草案，未重复发起分析"
+          : draft ? "草案已生成，可预览效果或确认应用" : "分析完成，保留当前时间轴";
         if (receipt === "synced") notifyOk(message);
         else applyResult(res, message);
       },
@@ -3002,7 +3128,12 @@ export default function LocalEditor() {
       context, packCode, projectId: project.project_id, expectedRevision: project.revision,
     });
     if (currentEditor.current.project?.project_id !== project.project_id) return;
-    applyResult(result, "已应用 Codex 剧本分析，一键精剪和配乐已更新依据 · ⌘Z 撤销");
+    applyResult(
+      result,
+      localCodexEnabled
+        ? "已应用 Codex 剧本分析，一键精剪和配乐已更新依据 · ⌘Z 撤销"
+        : "已应用剧本分析，一键精剪和配乐已更新依据 · ⌘Z 撤销",
+    );
   }
 
   function savePackaging(packaging: Packaging, platformSafeZone: string) {
@@ -3501,6 +3632,34 @@ export default function LocalEditor() {
     );
   }
 
+  async function handleRunLocalSeparation() {
+    if (!project || busyTask) return;
+    const hasSel = Boolean(loopRange && loopRange.endMs - loopRange.startMs >= 1000);
+    const params: Record<string, unknown> = {
+      mute_original: !hasSel && sepMuteOriginal,
+      apply_to_score_plan: !hasSel && localSepBackfillBed,
+    };
+    if (hasSel) {
+      params.start_ms = Math.round(loopRange!.startMs);
+      params.end_ms = Math.round(loopRange!.endMs);
+    }
+    await runAction(
+      "本地免费分离音频",
+      () => invoke<EditorActionResult>("editor_score_separate_local", { params }),
+      (res) => {
+        const bedPath = typeof res.data.bed_no_bgm_path === "string" ? res.data.bed_no_bgm_path : null;
+        if (bedPath) setSeparationFile(bedPath);
+        const backfilled = Number(res.data.backfilled_cue_count || 0);
+        const note = res.data.mute_original
+          ? `已用本地分离的人声和音效替换原声${backfilled > 0 ? `，并回填 ${backfilled} 段底床` : ""}（可撤销）`
+          : backfilled > 0
+            ? `本地分离完成，已回填 ${backfilled} 段换乐底床（原声保留）`
+            : "本地分离完成，四轨 WAV 已保存（原声保留）";
+        applyResult(res, note);
+      },
+    );
+  }
+
   async function handleExportStems() {
     if (!project || busyTask) return;
     await runAction(
@@ -3752,7 +3911,7 @@ export default function LocalEditor() {
               )}
           <div className="hm-polish-group">
             <button type="button" className="hm-btn hm-btn-sm"
-              title={vTrack?.locked ? "请先解锁视频主轨" : polishNotice}
+              title={vTrack?.locked ? "请先解锁视频主轨" : polishNoticeFor(localCodexEnabled)}
               disabled={!project || !videoClips.length || !!busyTask || vTrack?.locked}
               onClick={() => handleSmartPolish()}>
               <Icon name="magic" size={16} />一键精剪
@@ -3804,16 +3963,10 @@ export default function LocalEditor() {
                     onChange={(e) => setMixDraft({ ...effectiveMix, bgm_volume: Number(e.target.value) })}
                     onPointerUp={() => void applyAudioMix({ bgm_volume: effectiveMix.bgm_volume })} />
                 </label>
-                <label className="hm-check-row">
-                  <input type="checkbox" checked={effectiveMix.mute_original_audio}
-                    onChange={(e) => void applyAudioMix({ mute_original_audio: e.target.checked })} />
-                  <span>静音视频原声</span>
-                </label>
-                <label className="hm-check-row">
-                  <input type="checkbox" checked={Boolean(effectiveMix.bgm_seamless_non_overlap)}
-                    onChange={(e) => void applyAudioMix({ bgm_seamless_non_overlap: e.target.checked })} />
-                  <span>BGM 零重叠满铺（500–800 ms 淡化 + 下限保护）</span>
-                </label>
+                <AudioFinishControls
+                  effectiveMix={effectiveMix}
+                  onChange={(patch) => void applyAudioMix(patch)}
+                />
                 <div className="hm-action-pair">
                   <button type="button" className="hm-btn hm-btn-sm hm-flex-1"
                     disabled={!bgmClips.length || Boolean(busyTask)}
@@ -3883,15 +4036,15 @@ export default function LocalEditor() {
                   onClick={() => {
                     setExportMenuOpen(false);
                     void runAction(
-                      "30 fps 切点隔离精修导出",
+                      `${postFinishConfig.targetFps} fps 切点隔离精修导出`,
                       () =>
                         invoke<EditorActionResult>("editor_post_finish", {
                           outputPath: null,
-                          targetFps: 30,
-                          denoiseStrength: 1.2,
-                          interpolateMode: "mci",
-                          sharpenAmount: 0.35,
-                          writeVerifiedJson: true,
+                          targetFps: postFinishConfig.targetFps,
+                          denoiseStrength: postFinishConfig.denoiseStrength,
+                          interpolateMode: postFinishConfig.interpolateMode,
+                          sharpenAmount: postFinishConfig.sharpenAmount,
+                          writeVerifiedJson: postFinishConfig.writeVerifiedJson,
                           targetLufs,
                         }),
                       (res) => {
@@ -4232,26 +4385,11 @@ export default function LocalEditor() {
                     />
                   </label>
 
-                  <label className="hm-check-row">
-                    <input
-                      type="checkbox"
-                      checked={effectiveMix.mute_original_audio}
-                      onChange={(e) =>
-                        void applyAudioMix({ mute_original_audio: e.target.checked })
-                      }
-                    />
-                    <span>静音视频原声</span>
-                  </label>
-                  <label className="hm-check-row">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(effectiveMix.bgm_seamless_non_overlap)}
-                      onChange={(e) =>
-                        void applyAudioMix({ bgm_seamless_non_overlap: e.target.checked })
-                      }
-                    />
-                    <span>BGM 零重叠满铺（500–800 ms 淡化 + 下限保护）</span>
-                  </label>
+                  <AudioFinishControls
+                    idPrefix="audio-finish-panel"
+                    effectiveMix={effectiveMix}
+                    onChange={(patch) => void applyAudioMix(patch)}
+                  />
 
                   <div className="hm-action-pair">
                     <button
@@ -4683,35 +4821,78 @@ export default function LocalEditor() {
                 </>}
                 {audioPage === "分离" && <>
                 <section className="hm-tool-card">
-                  <h3>云端音频分离</h3>
+                  <h3>本地免费分离音频</h3>
                   <p className="hm-muted-note">
-                    分离人声、配乐和音效。音频将发送到云端，可能产生费用。
+                    完全离线免费，将原片拆分为人声、音效与背景音乐，便于直接换乐或留白。
                   </p>
                   <p className="hm-muted-note">
                     {loopRange && loopRange.endMs - loopRange.startMs >= 1000
                       ? `仅分离选区 ${formatClock(loopRange.startMs)} – ${formatClock(loopRange.endMs)}，保留原声。`
-                      : sepMuteOriginal ? "分离后用人声和音效替换全片原声。" : "仅保存分离文件，保留原声。"}
+                      : sepMuteOriginal
+                        ? "分离后用人声和音效替换全片原声。"
+                        : "保存四轨 WAV，保留原声。"}
                   </p>
-                  {!(scoreStatus?.has_ark_key || scoreStatus?.separation_configured) && <p className="hm-muted-note">云端音频分离需在「配乐」高级选项中配置自有方舟密钥或分离地址。</p>}
+                  <label className="hm-check-row">
+                    <input
+                      type="checkbox"
+                      disabled={!!loopRange && loopRange.endMs - loopRange.startMs >= 1000}
+                      checked={localSepBackfillBed && !(loopRange && loopRange.endMs - loopRange.startMs >= 1000)}
+                      onChange={(e) => setLocalSepBackfillBed(e.target.checked)}
+                    />
+                    <span>自动回填换乐纯人声底床</span>
+                  </label>
+                  <label className="hm-check-row">
+                    <input
+                      type="checkbox"
+                      disabled={!!loopRange && loopRange.endMs - loopRange.startMs >= 1000}
+                      checked={sepMuteOriginal && !(loopRange && loopRange.endMs - loopRange.startMs >= 1000)}
+                      onChange={(e) => setSepMuteOriginal(e.target.checked)}
+                    />
+                    <span>用分离后的人声和音效替换原声（仅全片）</span>
+                  </label>
                   <button
                     type="button"
                     className="hm-btn hm-btn-primary hm-btn-full"
-                    disabled={!project || !(scoreStatus?.has_ark_key || scoreStatus?.separation_configured) || Boolean(busyTask)}
-                    onClick={() => void handleRunSeparation(false)}
+                    disabled={!project || Boolean(busyTask)}
+                    onClick={() => void handleRunLocalSeparation()}
                   >
-                    云端分离音频
+                    本地免费分离音频
                   </button>
                   {separationFile && (
-                    <button type="button" className="hm-btn" onClick={() =>
+                    <button type="button" className="hm-btn hm-btn-full" onClick={() =>
                       void runAction("打开分轨目录", () => invoke("editor_reveal_path", { path: separationFile }))}>
                       查看分离文件
                     </button>
                   )}
                 </section>
                 <details className="hm-media-fold">
-                  <summary>高级 · 原声替换与分片计划</summary>
+                  <summary>高级 · 云端音频分离（自配方舟 Key）</summary>
                   <div className="hm-pane-stack">
                     <section className="hm-tool-card">
+                      <h3>云端音频分离</h3>
+                      <p className="hm-muted-note">
+                        分离人声、配乐和音效。音频将发送到云端，可能产生费用。
+                      </p>
+                      <p className="hm-muted-note">
+                        {loopRange && loopRange.endMs - loopRange.startMs >= 1000
+                          ? `仅分离选区 ${formatClock(loopRange.startMs)} – ${formatClock(loopRange.endMs)}，保留原声。`
+                          : sepMuteOriginal ? "分离后用人声和音效替换全片原声。" : "仅保存分离文件，保留原声。"}
+                      </p>
+                      {!(scoreStatus?.has_ark_key || scoreStatus?.separation_configured) && <p className="hm-muted-note">云端音频分离需在「配乐」高级选项中配置自有方舟密钥或分离地址。</p>}
+                      <button
+                        type="button"
+                        className="hm-btn hm-btn-primary hm-btn-full"
+                        disabled={!project || !(scoreStatus?.has_ark_key || scoreStatus?.separation_configured) || Boolean(busyTask)}
+                        onClick={() => void handleRunSeparation(false)}
+                      >
+                        云端分离音频
+                      </button>
+                      {separationFile && (
+                        <button type="button" className="hm-btn" onClick={() =>
+                          void runAction("打开分轨目录", () => invoke("editor_reveal_path", { path: separationFile }))}>
+                          查看分离文件
+                        </button>
+                      )}
                       <label className="hm-check-row">
                         <input
                           type="checkbox"
@@ -4948,7 +5129,9 @@ export default function LocalEditor() {
                 <section className="hm-tool-card">
                   <h3>9 宫格抽帧给 Agent</h3>
                   <p className="hm-muted-note">
-                    按镜头中点抽帧并叠加 9 宫格安全线，供 Codex / WorkBuddy 视觉查穿帮与避脸选位。
+                    {localCodexEnabled
+                      ? "按镜头中点抽帧并叠加 9 宫格安全线，供 Codex / WorkBuddy 视觉查穿帮与避脸选位。"
+                      : "按镜头中点抽帧并叠加 9 宫格安全线，供视觉查穿帮与避脸选位。"}
                   </p>
                   <button
                     type="button"
@@ -5045,6 +5228,7 @@ export default function LocalEditor() {
                 </>}
                 {toolPage === "结构" && project && (
                   <StructureAndCastPanel
+                    key={project.project_id}
                     clips={videoClips}
                     timeJumps={project.time_jumps ?? []}
                     endingPreset={project.ending_preset ?? null}
@@ -5061,9 +5245,10 @@ export default function LocalEditor() {
                       void runAction(
                         "更新统一分集片尾",
                         () => invoke<EditorActionResult>("editor_set_ending_preset", { endingPreset: next }),
-                        (res) => applyResult(res, next ? "已启用统一分集片尾预设" : "已关闭统一分集片尾"),
+                        (res) => applyResult(res, next?.enabled ? "已启用统一分集片尾预设" : "已关闭统一分集片尾"),
                       )
                     }
+                    onPickEndingSfx={() => invoke<string | null>("editor_pick_audio")}
                     onSaveIntroducedCharacters={(names) =>
                       void runAction(
                         "更新跨集角色台账",
@@ -5077,7 +5262,17 @@ export default function LocalEditor() {
                 {project && <>
                 <PostFinishExportCard
                   busy={Boolean(busyTask)}
+                  config={postFinishConfig}
+                  onChangeConfig={setPostFinishConfig}
                   lastReport={lastPostFinish}
+                  lastRenderHiss={
+                    project.last_render
+                      ? {
+                          quiet_hf_hiss_p10_dbfs: project.last_render.quiet_hf_hiss_p10_dbfs,
+                          hf_hiss_warning: project.last_render.hf_hiss_warning,
+                        }
+                      : null
+                  }
                   onRunPostFinish={(cfg: PostFinishConfigInput) =>
                     void runAction(
                       "30 fps 切点隔离精修导出",
@@ -5385,7 +5580,11 @@ export default function LocalEditor() {
             ) : (
               <div className="hm-empty-stage">
                 <img src={logo} alt="" className="hm-empty-logo" />
-                <h2>打开本地视频，或让 Codex / WorkBuddy 直接协同剪辑</h2>
+                <h2>
+                  {localCodexEnabled
+                    ? "打开本地视频，或让 Codex / WorkBuddy 直接协同剪辑"
+                    : "打开本地视频，开始智能剪辑与配乐"}
+                </h2>
                 <p>
                   导入素材，预览精剪效果，确认后导出成片或剪映草稿。
                 </p>
@@ -5471,6 +5670,7 @@ export default function LocalEditor() {
                     onAuditionCue={handleAuditionScoreCue}
                     onUpdateCue={handleCopilotUpdateCue}
                     onOpenAgentConnector={() => agentDialogRef.current?.showModal()}
+                    localCodexEnabled={localCodexEnabled}
                     onNotifyOk={notifyOk}
                   />
                 )}
@@ -5508,7 +5708,13 @@ export default function LocalEditor() {
                   <strong>已保留原片</strong>
                   <p className="hm-draft-summary">{polishReport.summary}</p>
                   {polishReport.warnings?.map((warning, i) => <p key={i} className="hm-draft-warn">{warning}</p>)}
-                  {polishReport.plan && <SmartDraftDetail plan={polishReport.plan} seek={seekToTimelineMs} />}
+                  {polishReport.plan && (
+                    <SmartDraftDetail
+                      plan={polishReport.plan}
+                      seek={seekToTimelineMs}
+                      localCodexEnabled={localCodexEnabled}
+                    />
+                  )}
                 </div>}
                 {pendingDrafts.length > 0 ? (
                   <section className="hm-sub-section">
@@ -5538,11 +5744,16 @@ export default function LocalEditor() {
                           {draft.warnings.length > 0 && (
                             <p className="hm-draft-warn">{draft.warnings.join("；")}</p>
                           )}
-                          {plan && !outdated && <SmartDraftDetail plan={plan} seek={ms => {
+                          {plan && !outdated && (
+                            <SmartDraftDetail
+                              plan={plan}
+                              localCodexEnabled={localCodexEnabled}
+                              seek={ms => {
                             cancelPlayback();
                             setPinnedDraftId(draft.draft_id);
                             seekToTimelineMs(ms);
-                          }} />}
+                          }} />
+                          )}
                           {plan && outdated && <p className="hm-draft-warn">时间轴已改变，请重新运行一键精剪。</p>}
                           <div className="hm-draft-actions">
                             <button
@@ -5665,6 +5876,9 @@ export default function LocalEditor() {
                     {project.last_render?.audit_passed === false && (
                       <p className="hm-draft-warn">成片时长或响度需要复核，请查看下方质检数据。</p>
                     )}
+                    {project.last_render?.hf_hiss_warning && (
+                      <p className="hm-draft-warn">{project.last_render.hf_hiss_warning}</p>
+                    )}
                     <div className="hm-receipt-stack">
                       {project.last_render && (
                         <div className="hm-receipt-card">
@@ -5758,6 +5972,12 @@ export default function LocalEditor() {
                             <span>编码器</span>
                             <strong>{project.last_render.encoder_used}</strong>
                           </div>
+                          {project.last_render.quiet_hf_hiss_p10_dbfs != null && (
+                            <div className="hm-metric-cell hm-span-2">
+                              <span>安静段底噪</span>
+                              <strong>{project.last_render.quiet_hf_hiss_p10_dbfs.toFixed(1)} dBFS</strong>
+                            </div>
+                          )}
                         </div>
                       )}
                       {project.last_stems_export && (

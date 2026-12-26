@@ -92,6 +92,8 @@
 }
 .hm-speed-common { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .hm-speed-common button { min-height: 42px; cursor: pointer; font-size: 13px; }
+.hm-speed-trim { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.hm-speed-trim button { min-height: 36px; cursor: pointer; font-size: 12px; }
 .hm-speed-modes button:hover, .hm-speed-clip:hover { background: var(--hm-surface-active); }
 .hm-speed-modes button[aria-pressed=true] {
   border-color: var(--hm-accent-border);

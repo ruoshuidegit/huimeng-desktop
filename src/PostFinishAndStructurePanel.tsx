@@ -51,6 +51,7 @@ export function StructureAndCastPanel({
   busy,
   onSaveTimeJumps,
   onSaveEndingPreset,
+  onPickEndingSfx,
   onSaveIntroducedCharacters,
 }: {
   clips: TrackClip[];
@@ -60,6 +61,7 @@ export function StructureAndCastPanel({
   busy: boolean;
   onSaveTimeJumps: (next: TimeJumpInsert[]) => void;
   onSaveEndingPreset: (next: EpisodeEndingPreset | null) => void;
+  onPickEndingSfx?: () => Promise<string | null>;
   onSaveIntroducedCharacters: (next: string[]) => void;
 }) {
   const [afterClipId, setAfterClipId] = useState(clips[0]?.clip_id ?? "");
@@ -264,25 +266,68 @@ export function StructureAndCastPanel({
                 }
               />
             </label>
+            <label className="hm-field">
+              <span>片尾音效路径（可选）</span>
+              <div className="hm-action-pair">
+                <input
+                  type="text"
+                  className="hm-flex-1"
+                  value={endingDraft.ending_sfx_path ?? ""}
+                  placeholder="留空则仅使用暖白闪屏与定格"
+                  onChange={(e) =>
+                    setEndingDraft({
+                      ...endingDraft,
+                      ending_sfx_path: e.target.value.trim() ? e.target.value : null,
+                    })
+                  }
+                />
+                {onPickEndingSfx && (
+                  <button
+                    type="button"
+                    className="hm-btn hm-btn-sm"
+                    disabled={busy}
+                    onClick={() => {
+                      void onPickEndingSfx().then((picked) => {
+                        if (picked) {
+                          setEndingDraft((prev) => ({ ...prev, ending_sfx_path: picked }));
+                        }
+                      });
+                    }}
+                  >
+                    选择音频
+                  </button>
+                )}
+              </div>
+            </label>
           </>
         )}
         <button
           type="button"
           className="hm-btn hm-btn-full"
           disabled={busy}
-          onClick={() =>
-            onSaveEndingPreset(
-              endingDraft.enabled
-                ? {
-                    ...endingDraft,
-                    flash_duration_ms: Math.max(100, Math.min(1500, Math.round(endingDraft.flash_duration_ms))),
-                    freeze_duration_ms: Math.max(200, Math.min(3000, Math.round(endingDraft.freeze_duration_ms))),
-                    ending_sfx_offset_ms: Math.max(-1000, Math.min(0, Math.round(endingDraft.ending_sfx_offset_ms))),
-                    ending_sfx_fade_out_ms: Math.max(0, Math.min(2000, Math.round(endingDraft.ending_sfx_fade_out_ms))),
-                  }
-                : null,
-            )
-          }
+          onClick={() => {
+            const safeFlash = Number.isFinite(endingDraft.flash_duration_ms)
+              ? endingDraft.flash_duration_ms
+              : DEFAULT_ENDING.flash_duration_ms;
+            const safeFreeze = Number.isFinite(endingDraft.freeze_duration_ms)
+              ? endingDraft.freeze_duration_ms
+              : DEFAULT_ENDING.freeze_duration_ms;
+            const safeOffset = Number.isFinite(endingDraft.ending_sfx_offset_ms)
+              ? endingDraft.ending_sfx_offset_ms
+              : -244;
+            const safeFade = Number.isFinite(endingDraft.ending_sfx_fade_out_ms)
+              ? endingDraft.ending_sfx_fade_out_ms
+              : DEFAULT_ENDING.ending_sfx_fade_out_ms;
+            onSaveEndingPreset({
+              ...endingDraft,
+              enabled: Boolean(endingDraft.enabled),
+              ending_sfx_path: endingDraft.ending_sfx_path?.trim() || null,
+              flash_duration_ms: Math.max(100, Math.min(1500, Math.round(safeFlash))),
+              freeze_duration_ms: Math.max(200, Math.min(3000, Math.round(safeFreeze))),
+              ending_sfx_offset_ms: Math.max(-1000, Math.min(0, Math.round(safeOffset))),
+              ending_sfx_fade_out_ms: Math.max(0, Math.min(2000, Math.round(safeFade))),
+            });
+          }}
         >
           保存片尾预设
         </button>
@@ -356,20 +401,27 @@ export function StructureAndCastPanel({
 
 export function PostFinishExportCard({
   busy,
+  config,
+  onChangeConfig,
   lastReport,
+  lastRenderHiss,
   onRunPostFinish,
   onRevealPath,
 }: {
   busy: boolean;
+  config: PostFinishConfigInput;
+  onChangeConfig: (next: PostFinishConfigInput) => void;
   lastReport: VerifiedPostFinishReport | null;
+  lastRenderHiss?: {
+    quiet_hf_hiss_p10_dbfs?: number | null;
+    hf_hiss_warning?: string | null;
+  } | null;
   onRunPostFinish: (config: PostFinishConfigInput) => void;
   onRevealPath: (path: string) => void;
 }) {
-  const [targetFps, setTargetFps] = useState(30);
-  const [interpolateMode, setInterpolateMode] = useState<"mci" | "blend" | "fps">("mci");
-  const [denoiseStrength, setDenoiseStrength] = useState(1.2);
-  const [sharpenAmount, setSharpenAmount] = useState(0.35);
-  const [writeVerifiedJson, setWriteVerifiedJson] = useState(true);
+  const { targetFps, interpolateMode, denoiseStrength, sharpenAmount, writeVerifiedJson } = config;
+  const setConfig = (patch: Partial<PostFinishConfigInput>) =>
+    onChangeConfig({ ...config, ...patch });
 
   return (
     <section className="hm-tool-card">
@@ -379,7 +431,7 @@ export function PostFinishExportCard({
       </p>
       <label className="hm-field">
         <span>目标帧率</span>
-        <select value={targetFps} onChange={(e) => setTargetFps(Number(e.target.value))}>
+        <select value={targetFps} onChange={(e) => setConfig({ targetFps: Number(e.target.value) })}>
           <option value={30}>30 fps（推荐）</option>
           <option value={60}>60 fps</option>
         </select>
@@ -388,7 +440,9 @@ export function PostFinishExportCard({
         <span>补帧模式</span>
         <select
           value={interpolateMode}
-          onChange={(e) => setInterpolateMode(e.target.value as "mci" | "blend" | "fps")}
+          onChange={(e) =>
+            setConfig({ interpolateMode: e.target.value as "mci" | "blend" | "fps" })
+          }
         >
           <option value="mci">运动补偿 mci（高质量）</option>
           <option value="blend">帧混合 blend（较快）</option>
@@ -403,7 +457,7 @@ export function PostFinishExportCard({
           max={4}
           step={0.2}
           value={denoiseStrength}
-          onChange={(e) => setDenoiseStrength(Number(e.target.value))}
+          onChange={(e) => setConfig({ denoiseStrength: Number(e.target.value) })}
         />
       </label>
       <label className="hm-field">
@@ -414,14 +468,14 @@ export function PostFinishExportCard({
           max={1.2}
           step={0.05}
           value={sharpenAmount}
-          onChange={(e) => setSharpenAmount(Number(e.target.value))}
+          onChange={(e) => setConfig({ sharpenAmount: Number(e.target.value) })}
         />
       </label>
       <label className="hm-check-row">
         <input
           type="checkbox"
           checked={writeVerifiedJson}
-          onChange={(e) => setWriteVerifiedJson(e.target.checked)}
+          onChange={(e) => setConfig({ writeVerifiedJson: e.target.checked })}
         />
         <span>写出 verified.json 质检签收文件</span>
       </label>
@@ -429,18 +483,22 @@ export function PostFinishExportCard({
         type="button"
         className="hm-btn hm-btn-primary hm-btn-full"
         disabled={busy}
-        onClick={() =>
-          onRunPostFinish({
-            targetFps,
-            interpolateMode,
-            denoiseStrength,
-            sharpenAmount,
-            writeVerifiedJson,
-          })
-        }
+        onClick={() => onRunPostFinish(config)}
       >
         执行精修并导出成片
       </button>
+
+      {lastRenderHiss?.hf_hiss_warning && (
+        <p className="hm-draft-warn" style={{ marginTop: 8 }}>
+          {lastRenderHiss.hf_hiss_warning}
+        </p>
+      )}
+      {lastRenderHiss?.quiet_hf_hiss_p10_dbfs != null && (
+        <div className="hm-mini-receipt" style={{ marginTop: 6 }}>
+          <span>安静段高频底噪 (P10)</span>
+          <strong>{lastRenderHiss.quiet_hf_hiss_p10_dbfs.toFixed(1)} dBFS</strong>
+        </div>
+      )}
 
       {lastReport && (
         <div className="hm-mini-receipt" style={{ marginTop: 8, flexDirection: "column", alignItems: "flex-start", gap: 4 }}>

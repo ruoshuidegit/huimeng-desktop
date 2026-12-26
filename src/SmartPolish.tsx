@@ -5,7 +5,12 @@ import type { ProjectFile, TrackClip } from "./LocalEditor";
 import type { OverlayItem } from "./TimelineStyle";
 import "./SmartPolish.css";
 
-export const polishNotice = "一键精剪通过本机 Codex 将主轨已选画面的低清无声视频、字幕、镜头分析和已应用的剧本摘要、人物线索及相关场次发送至已登录的服务，消耗额度。原声本机分析，先出草案再确认。";
+export const polishNotice = "一键精剪将主轨已选画面的低清无声视频、字幕、镜头分析和已应用的剧本摘要、人物线索及相关场次发送至分析服务，消耗额度。原声本机分析，先出草案再确认。";
+export function polishNoticeFor(localCodexEnabled: boolean): string {
+  return localCodexEnabled
+    ? "一键精剪通过本机 Codex 将主轨已选画面的低清无声视频、字幕、镜头分析和已应用的剧本摘要、人物线索及相关场次发送至已登录的服务，消耗额度。原声本机分析，先出草案再确认。"
+    : polishNotice;
+}
 
 const modes = {
   smart: ["智能推荐", "根据剧情、动作和情绪分配节奏，保留必要停顿。"],
@@ -30,6 +35,11 @@ const guards = {
   protect_manual: "保护手动调速",
   interpolate: "慢动作补帧",
 };
+const trimModes = {
+  conservative: ["保守删减（默认）", "仅删除已审核的黑场与静音废片，完整保留全部镜头与原停顿。"],
+  aggressive: ["激进删减（快节奏）", "自动删减无对白低运动拖沓镜头，并收紧对白镜首尾静音留白；仍保护对白、配音、字幕与关键情绪节拍。"],
+};
+type TrimAggressiveness = keyof typeof trimModes;
 type Mode = keyof typeof modes;
 const commonModes: Mode[] = ["smart", "natural", "brisk", "off"];
 const advancedModes = (Object.keys(modes) as Mode[]).filter(mode => !commonModes.includes(mode));
@@ -44,12 +54,14 @@ export type SpeedStrategy = {
   preset: Preset;
   points?: Point[];
   target_duration_ms?: number;
+  trim_aggressiveness?: TrimAggressiveness;
   exclude_clip_ids: string[];
 } & Record<keyof typeof guards, boolean>;
 
 export const initialSpeed: SpeedStrategy = {
   mode: "smart", genre: "auto", intensity: 50, preset: "natural",
-  auto_intros: false, protect_dialogue: true, protect_landscape_speed: true, protect_manual: true, interpolate: true, exclude_clip_ids: [],
+  auto_intros: false, protect_dialogue: true, protect_landscape_speed: true, protect_manual: true, interpolate: true,
+  trim_aggressiveness: "conservative", exclude_clip_ids: [],
 };
 type Draft = ProjectFile["pending_drafts"][number];
 type Span = { start_ms: number; end_ms: number; reason: string };
@@ -60,6 +72,7 @@ type Decision = Span & {
 interface SmartPlan {
   story: string;
   mode: string;
+  trim_aggressiveness?: TrimAggressiveness;
   before_ms: number;
   duration_ms: number;
   analysis_input: "video";
@@ -97,8 +110,10 @@ function label(preset: string) {
 }
 
 export function speedTitle(strategy: SpeedStrategy) {
-  if (strategy.mode !== "custom") return modes[strategy.mode][0];
-  return strategy.points?.length ? "自定义曲线" : label(strategy.preset);
+  const base = strategy.mode !== "custom"
+    ? modes[strategy.mode][0]
+    : strategy.points?.length ? "自定义曲线" : label(strategy.preset);
+  return strategy.trim_aggressiveness === "aggressive" ? `${base} · 激进` : base;
 }
 
 function Curve({ points }: { points: [number, number][] }) {
@@ -206,6 +221,7 @@ export function SpeedSettings({ initial, clips, cast, introducedCharacters = [],
     }
     onSave({
       ...form, preset: custom ? form.preset : "natural",
+      trim_aggressiveness: form.trim_aggressiveness ?? "conservative",
       auto_intros: cast.length > 0 && form.auto_intros,
       points, target_duration_ms: timed ? Math.round(Number(target) * 1000) : undefined,
       exclude_clip_ids: clips.filter(c => form.exclude_clip_ids.includes(c.clip_id)).map(c => c.clip_id),
@@ -219,8 +235,10 @@ export function SpeedSettings({ initial, clips, cast, introducedCharacters = [],
       {modes[mode][0]}
     </button>
   );
+  const trimMode: TrimAggressiveness = form.trim_aggressiveness ?? "conservative";
   const activeOptions = [
     !commonModes.includes(form.mode) && speedTitle(form),
+    trimMode === "aggressive" && "激进删减",
     form.mode !== "off" && form.genre !== "auto" && genres[form.genre],
     form.mode !== "off" && form.intensity !== 50 && `强度 ${form.intensity}%`,
     cast.length > 0 && form.auto_intros && "人物登场卡",
@@ -241,6 +259,15 @@ export function SpeedSettings({ initial, clips, cast, introducedCharacters = [],
             {commonModes.map(chooseMode)}
           </div>
           <p className="hm-speed-description">{modes[form.mode][1]}</p>
+          <div className="hm-speed-modes hm-speed-trim" role="group" aria-label="拖沓镜头删减程度">
+            {(Object.keys(trimModes) as TrimAggressiveness[]).map(value => (
+              <button key={value} type="button" data-testid={`trim-mode-${value}`} aria-pressed={trimMode === value}
+                onClick={() => change({ trim_aggressiveness: value })}>
+                {trimModes[value][0]}
+              </button>
+            ))}
+          </div>
+          <p className="hm-speed-description">{trimModes[trimMode][1]}</p>
           {!form.protect_dialogue && <p className="hm-speed-warning">对白保护已关闭，变速可能改变对白语速。</p>}
           <details className="hm-speed-advanced" ref={advanced} open={advancedModes.includes(initial.mode)}>
             <summary>高级设置
@@ -385,13 +412,29 @@ function DecisionRow({ item, number, seek }: {
   </div>;
 }
 
-export function SmartDraftDetail({ plan, seek }: { plan: SmartPlan; seek: (ms: number) => void }) {
+export function SmartDraftDetail({
+  plan,
+  seek,
+  localCodexEnabled = false,
+}: {
+  plan: SmartPlan;
+  seek: (ms: number) => void;
+  localCodexEnabled?: boolean;
+}) {
   const [showAll, setShowAll] = useState(false);
-  const input = plan.analysis_input === "video" ? "Codex 视频分析 · 本机音频分析" : "分析来源待核对";
+  const input =
+    plan.analysis_input === "video"
+      ? localCodexEnabled
+        ? "Codex 视频分析 · 本机音频分析"
+        : "云端视频分析 · 本机音频分析"
+      : "分析来源待核对";
   const adjusted = plan.decisions.filter(changed).length;
   return (
     <div className="hm-speed-review">
-      <strong>原片 {seconds(plan.before_ms)} → 预计 {seconds(plan.duration_ms)}</strong>
+      <strong>
+        原片 {seconds(plan.before_ms)} → 预计 {seconds(plan.duration_ms)}
+        {plan.trim_aggressiveness === "aggressive" && " · 激进删减"}
+      </strong>
       <details className="hm-speed-story">
         <summary>{modes[plan.mode as Mode]?.[0] || "智能精剪"} · 剧情与分析依据</summary>
         <small>{input}</small>

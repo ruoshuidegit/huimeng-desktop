@@ -30,6 +30,7 @@ interface AiCopilotPanelProps {
   onUpdateCue: (index: number, patch: Partial<ScoreCue>) => Promise<void>;
   onOpenAgentConnector: () => void;
   onNotifyOk: (msg: string) => void;
+  localCodexEnabled?: boolean;
 }
 
 export function AiCopilotPanel({
@@ -50,6 +51,7 @@ export function AiCopilotPanel({
   onUpdateCue,
   onOpenAgentConnector,
   onNotifyOk,
+  localCodexEnabled = false,
 }: AiCopilotPanelProps) {
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<CopilotMessage[]>([]);
@@ -96,6 +98,13 @@ export function AiCopilotPanel({
         onPlanEpisodeScore();
         pushReply(trimmed, "已触发整集配乐规划。");
         return;
+      case "tame_loud_cue":
+        await onUpdateCue(intent.cueIndex, { gain: intent.nextGain, auto_mix: true });
+        pushReply(
+          trimmed,
+          `已将第 ${intent.cueIndex + 1} 段配乐增益调低至 ${Math.round(intent.nextGain * 100)}% 并开启对白避让（可按 ⌘Z 撤销）。`,
+        );
+        return;
       case "lower_cue_gain":
         await onUpdateCue(intent.cueIndex, { gain: intent.nextGain });
         pushReply(
@@ -117,7 +126,9 @@ export function AiCopilotPanel({
       case "codex_handoff":
         pushReply(
           trimmed,
-          "已整理脱敏后的时间轴上下文指令，可复制发送给本机 Codex 或外部 Agent 连接器。",
+          localCodexEnabled
+            ? "已整理脱敏后的时间轴上下文指令，可复制发送给本机 Codex 或外部 Agent 连接器。"
+            : "已整理脱敏后的时间轴上下文指令，可复制给外部智能体或工作流继续处理。",
           intent.prompt,
         );
         return;
