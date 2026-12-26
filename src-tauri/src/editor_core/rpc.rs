@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::draft::{
-    apply_direct_op, apply_draft, build_auto_clean_draft, discard_draft, propose_draft, redo_last, undo_last,
+    apply_direct_op, apply_draft, build_auto_clean_draft, discard_draft,
+    propose_draft_with_notes, redo_last, undo_last,
 };
 use super::dubbing::{build_dub_status_report, probe_audio_file};
 use super::ffmpeg::{
@@ -14,8 +15,9 @@ use super::graphics::extract_contact_sheets;
 use super::jianying::export_with_styles;
 use super::model::{
     append_media_to_project, default_project_path_for_video, init_project_from_media_list,
-    load_project, push_project_snapshot, save_project_atomic, stable_uuid, AudioClip, EditOp,
-    EditorError, GainPoint, MediaAsset, ProjectFile, MAX_TRACK_CLIPS,
+    load_project, now_iso, push_project_snapshot, save_project_atomic, stable_uuid,
+    validate_review_note_input, AudioClip, EditOp, EditorError, GainPoint, MediaAsset,
+    ProjectFile, ReviewNote, MAX_REVIEW_NOTES, MAX_TRACK_CLIPS,
 };
 use super::render::render_project_mp4;
 use super::{automix, projects, rhythm, scoring, stems, toolbox};
@@ -238,20 +240,126 @@ pub fn execute_headless(
     let proj_path = resolve_headless_project_path(params, explicit_project_path)?;
     let mut project = load_project(&proj_path)?;
     let result = execute_on_loaded_project(method, params, &mut project, &proj_path)?;
+    if !should_skip_save(method, params) {
+        save_project_atomic(&proj_path, &project)?;
+    }
+    Ok(result)
+}
+
+/// 单一真源：判断 RPC 方法是否不修改工程文件，避免 `execute_headless` 与 `dispatch_live_rpc` 漂移。
+pub fn should_skip_save(method: &str, params: &Value) -> bool {
     let is_dry_run = params["dry_run"].as_bool() == Some(true);
-    let skip_save = matches!(
+    matches!(
         method,
         "project.inspect"
+            | "project.summary"
+            | "review.list"
             | "score.cue_sheet"
             | "score.auto_plan"
             | "score.bank"
             | "music.plan"
             | "score.separate_local_status"
-    ) || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"));
-    if !skip_save {
-        save_project_atomic(&proj_path, &project)?;
+    ) || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"))
+}
+
+pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine: &str) -> Value {
+    let ptr = super::live::read_live_pointer(project_path);
+    let phase = ptr
+        .as_ref()
+        .map(|p| match p.phase {
+            super::live::LivePhase::Preparing => "preparing",
+            super::live::LivePhase::ReviewReady => "review_ready",
+            super::live::LivePhase::Finalized => "finalized",
+        })
+        .unwrap_or("review_ready");
+    let audit_status = ptr
+        .as_ref()
+        .map(|p| match p.audit_status {
+            super::live::LiveAuditStatus::Auditing => "auditing",
+            super::live::LiveAuditStatus::Passed => "passed",
+            super::live::LiveAuditStatus::IssuesFound => "issues_found",
+        })
+        .unwrap_or("auditing");
+    let video_clips: usize = project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == "video")
+        .map(|t| t.clips.len())
+        .sum();
+    let score_cues = project
+        .score_plan
+        .as_ref()
+        .map(|sp| sp.cues.len())
+        .unwrap_or(0);
+    let open_notes = project
+        .review_notes
+        .iter()
+        .filter(|n| n.status == "open")
+        .count();
+    let pending_drafts = project
+        .pending_drafts
+        .iter()
+        .filter(|d| d.status == super::model::DraftStatus::Pending)
+        .count();
+    let qc_high = project
+        .findings
+        .iter()
+        .filter(|f| !f.safe_to_trim || f.in_speech)
+        .count();
+    let qc_medium = project
+        .findings
+        .iter()
+        .filter(|f| f.safe_to_trim && !f.in_speech)
+        .count();
+    let name_short: String = project.name.chars().take(64).collect();
+    let latest_mp4 = project.last_render.as_ref().map(|r| r.output_path.clone());
+    let jianying_dir = project
+        .last_jianying_export
+        .as_ref()
+        .map(|r| r.draft_dir.clone());
+    let mut out = json!({
+        "schema_version": 1,
+        "engine": engine,
+        "project_name": name_short,
+        "project_path": dunce::simplified(project_path).display().to_string(),
+        "revision": project.revision,
+        "phase": phase,
+        "audit_status": audit_status,
+        "duration_ms": project.total_duration_ms(),
+        "aspect_ratio": project.aspect_ratio,
+        "counts": {
+            "video_clips": video_clips,
+            "audio_clips": project.audio_clips.len(),
+            "subtitles": project.subtitles.len(),
+            "score_cues": score_cues,
+            "open_notes": open_notes,
+            "pending_drafts": pending_drafts,
+            "qc_high": qc_high,
+            "qc_medium": qc_medium,
+        },
+        "outputs": {
+            "latest_mp4": latest_mp4,
+            "jianying_dir": jianying_dir,
+        },
+        "cloud_binding": project.cloud_binding.as_ref().map(|b| json!({
+            "project_id": b.project_id,
+            "episode_ids": b.episode_ids,
+            "delivery_fingerprint": b.delivery_fingerprint,
+        })),
+        "next_hint": if open_notes > 0 {
+            "有待处理审片批注，请读取 review list 后按 ID 局部返修"
+        } else {
+            "可在桌面端按 C 对比原片与当前版，按 N 添加修改批注"
+        },
+    });
+    // 严格保证结构化速报不超过 2048 UTF-8 字节。
+    if serde_json::to_vec(&out).map(|b| b.len()).unwrap_or(0) > 2048 {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("outputs".to_string(), json!({}));
+            obj.insert("next_hint".to_string(), json!(""));
+        }
     }
-    Ok(result)
+    out
 }
 
 fn resolve_headless_project_path(
@@ -297,6 +405,134 @@ pub fn execute_on_loaded_project(
             "project_path": dunce::simplified(project_path).display().to_string(),
             "project": project
         })),
+        "project.summary" => {
+            let engine = opt_str(params, "engine").unwrap_or("local");
+            Ok(build_project_summary(project, project_path, engine))
+        }
+        "review.list" => {
+            let filter_status = opt_str(params, "status");
+            let notes: Vec<&ReviewNote> = project
+                .review_notes
+                .iter()
+                .filter(|n| match filter_status {
+                    Some(st) if st != "all" => n.status == st,
+                    _ => true,
+                })
+                .collect();
+            Ok(json!({
+                "revision": project.revision,
+                "count": notes.len(),
+                "notes": notes
+            }))
+        }
+        "review.add" => {
+            if project.review_notes.len() >= MAX_REVIEW_NOTES {
+                return Err(EditorError::invalid_input(format!(
+                    "单个工程最多保留 {MAX_REVIEW_NOTES} 条审片批注，请先清理已忽略或已处理项"
+                )));
+            }
+            let target_type = opt_str(params, "target_type").unwrap_or("range");
+            let target_id = opt_str(params, "target_id").map(ToString::to_string);
+            let start_ms = params["start_ms"]
+                .as_u64()
+                .ok_or_else(|| EditorError::invalid_input("缺少必填整数参数: start_ms"))?;
+            let end_ms = params["end_ms"].as_u64().unwrap_or(start_ms);
+            let category = opt_str(params, "category").unwrap_or("other");
+            let comment = req_str(params, "comment")?;
+            let author = opt_str(params, "author").unwrap_or("human");
+            let clean_comment =
+                validate_review_note_input(target_type, start_ms, end_ms, category, comment, "open")?;
+            let now = now_iso();
+            let note_id = stable_uuid(
+                &project.project_id,
+                &format!("note:{}:{}:{}:{}", project.review_notes.len(), start_ms, end_ms, now),
+            );
+            let note = ReviewNote {
+                note_id,
+                created_revision: project.revision,
+                target_type: target_type.to_string(),
+                target_id,
+                start_ms,
+                end_ms,
+                category: category.to_string(),
+                comment: clean_comment,
+                status: "open".to_string(),
+                author: author.to_string(),
+                resolved_by_draft_id: None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            project.review_notes.push(note.clone());
+            project.touch();
+            Ok(json!({
+                "revision": project.revision,
+                "note": note
+            }))
+        }
+        "review.update" => {
+            let note_id = req_str(params, "note_id")?;
+            let Some(note) = project
+                .review_notes
+                .iter_mut()
+                .find(|n| n.note_id == note_id)
+            else {
+                return Err(EditorError::not_found(format!("未找到批注: {note_id}")));
+            };
+            let next_target_type = opt_str(params, "target_type").unwrap_or(note.target_type.as_str()).to_string();
+            let next_start = params["start_ms"].as_u64().unwrap_or(note.start_ms);
+            let next_end = params["end_ms"].as_u64().unwrap_or(note.end_ms);
+            let next_category = opt_str(params, "category").unwrap_or(note.category.as_str()).to_string();
+            let next_comment = opt_str(params, "comment").unwrap_or(note.comment.as_str()).to_string();
+            let next_status = opt_str(params, "status").unwrap_or(note.status.as_str()).to_string();
+            let clean_comment = validate_review_note_input(
+                &next_target_type,
+                next_start,
+                next_end,
+                &next_category,
+                &next_comment,
+                &next_status,
+            )?;
+            note.target_type = next_target_type;
+            note.start_ms = next_start;
+            note.end_ms = next_end;
+            note.category = next_category;
+            note.comment = clean_comment;
+            note.status = next_status;
+            note.updated_at = now_iso();
+            let updated = note.clone();
+            project.touch();
+            Ok(json!({
+                "revision": project.revision,
+                "note": updated
+            }))
+        }
+        "review.resolve" => {
+            let note_id = req_str(params, "note_id")?;
+            let status = opt_str(params, "status").unwrap_or("addressed");
+            if !super::model::REVIEW_STATUSES.contains(&status) {
+                return Err(EditorError::invalid_input(format!("不支持的批注状态: {status}")));
+            }
+            let Some(note) = project
+                .review_notes
+                .iter_mut()
+                .find(|n| n.note_id == note_id)
+            else {
+                return Err(EditorError::not_found(format!("未找到批注: {note_id}")));
+            };
+            note.status = status.to_string();
+            if status == "open" {
+                note.resolved_by_draft_id = None;
+            } else if let Some(draft_id) = opt_str(params, "resolved_by_draft_id") {
+                note.resolved_by_draft_id = Some(draft_id.to_string());
+            }
+            note.updated_at = now_iso();
+            let updated = note.clone();
+            project.touch();
+            Ok(json!({
+                "revision": project.revision,
+                "note": updated
+            }))
+        }
         "media.analyze" => {
             let tools = resolve_ffmpeg_tools()?;
             let summary = analyze_project_media(&tools, project)?;
@@ -455,7 +691,23 @@ pub fn execute_on_loaded_project(
             if ops.iter().any(|op| matches!(op, EditOp::SmartPolish { .. })) {
                 return Err(EditorError::invalid_input("请在本地剪辑窗口生成精剪方案"));
             }
-            let draft = propose_draft(project, expected_revision, source, author, summary, ops)?;
+            let resolves_note_ids: Vec<String> = params["resolves_note_ids"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let draft = propose_draft_with_notes(
+                project,
+                expected_revision,
+                source,
+                author,
+                summary,
+                ops,
+                resolves_note_ids,
+            )?;
             Ok(json!({
                 "revision": project.revision,
                 "draft": draft
@@ -1569,5 +1821,18 @@ fn sanitize_file_stem(name: &str) -> String {
         "output".to_string()
     } else {
         cleaned.trim_matches('_').to_string()
+    }
+}
+
+#[cfg(all(test, feature = "commercial-gui", not(feature = "cli-pro")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commercial_gui_without_cli_pro_blocks_headless_actions() {
+        assert!(ensure_headless_permitted("doctor").is_ok());
+        let err = ensure_headless_permitted("render.mp4").unwrap_err();
+        assert_eq!(err.code, "FORBIDDEN");
+        assert_eq!(err.status, 403);
     }
 }

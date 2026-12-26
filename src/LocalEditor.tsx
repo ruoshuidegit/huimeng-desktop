@@ -34,6 +34,8 @@ import { SoundLibraryDrawer } from "./SoundLibraryDrawer";
 import { AiCopilotPanel } from "./AiCopilotPanel";
 import CloudPullModal from "./CloudPullModal";
 import type { CloudAuthStatus } from "./cloudPullModel";
+import { LiveProgressBar, type LivePointer, type LiveVersionEntry } from "./LiveProgressBar";
+import { ReviewNotesPanel, type ReviewNote } from "./ReviewNotesPanel";
 import {
   computeKeyboardStepMs,
   resolveEffectiveAudioMuted,
@@ -545,7 +547,9 @@ export interface ProjectFile {
     episode_numbers: number[];
     clip_scope: string;
     pulled_at: string;
+    delivery_fingerprint?: string | null;
   } | null;
+  review_notes?: ReviewNote[];
   markers?: TimelineMarker[];
   subtitles: SubtitleCue[];
   overlays: OverlayItem[];
@@ -576,6 +580,7 @@ export interface EditorBootstrap {
   media_token: string;
   ipc_port: number;
   agent_bridge_enabled?: boolean;
+  live_pointer?: LivePointer | null;
   media_handles?: Record<string, string>;
   doctor: DoctorReport;
   project_path: string | null;
@@ -1139,6 +1144,22 @@ export default function LocalEditor() {
   const [syncMenuOpen, setSyncMenuOpen] = useState<boolean>(false);
   const [cloudModalOpen, setCloudModalOpen] = useState<boolean>(false);
   const [cloudAuth, setCloudAuth] = useState<CloudAuthStatus | null>(null);
+  const [livePointer, setLivePointer] = useState<LivePointer | null>(null);
+  const [selectedLiveVersionId, setSelectedLiveVersionId] = useState<string | null>(null);
+  const [liveVersionPreview, setLiveVersionPreview] = useState<{ entry: LiveVersionEntry; path: string } | null>(null);
+  const liveVersionDialogRef = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    if (!liveVersionPreview) return;
+    if (!liveVersionDialogRef.current?.open) liveVersionDialogRef.current?.showModal();
+  }, [liveVersionPreview]);
+  const [pendingExternalUpdate, setPendingExternalUpdate] = useState<{
+    project_path: string | null;
+    project: ProjectFile | null;
+    media_handles?: Record<string, string>;
+  } | null>(null);
+  const [quickNoteOpen, setQuickNoteOpen] = useState<boolean>(false);
+  const [bridgeBusy, setBridgeBusy] = useState<boolean>(false);
+  const [bridgeMsg, setBridgeMsg] = useState<string>("");
   const localCodexEnabled = !cloudAuth?.logged_in && bootstrap?.agent_bridge_enabled !== false;
   const [referencedScoreCueIndex, setReferencedScoreCueIndex] = useState<number | null>(null);
   const [smartSplitOpen, setSmartSplitOpen] = useState<boolean>(false);
@@ -1180,6 +1201,9 @@ export default function LocalEditor() {
   const gapClock = useRef<{ timeline: number; now: number } | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
   const dragOpRef = useRef<DragOp | null>(null);
+  const mixDraftRef = useRef<AudioMixSettings | null>(null);
+  mixDraftRef.current = mixDraft;
+  const trimActiveRef = useRef(false);
 
   playheadMsRef.current = playheadMs;
   isPlayingRef.current = isPlaying;
@@ -1216,6 +1240,7 @@ export default function LocalEditor() {
       setProject(data.project);
       setProjectPath(data.project_path);
       setProjects(data.projects || []);
+      setLivePointer(data.live_pointer ?? null);
       if (data.project) {
         setTargetLufs(data.project.target_lufs);
         setViewMode("studio");
@@ -1291,6 +1316,13 @@ export default function LocalEditor() {
         void invoke("editor_entitlement_refresh").catch(() => {});
       }
     });
+    const unlistenLivePromise = listen<LivePointer>(
+      "local-editor-live-state",
+      (event) => {
+        if (!active) return;
+        setLivePointer(event.payload);
+      },
+    );
     const unlistenPromise = listen<{
       project_path: string | null;
       project: ProjectFile | null;
@@ -1299,19 +1331,31 @@ export default function LocalEditor() {
       "local-editor-updated",
       (event) => {
         registerMediaHandles(event.payload.media_handles);
+        const cur = currentEditor.current;
+        const incoming = event.payload.project;
+        const incomingPath = event.payload.project_path;
+        // 若用户停留在首页、存在未保存混音草稿、或正在拖拽，不抢焦点、不冲掉草稿，改为顶部非阻塞提示。
+        const busyInteracting =
+          Boolean(dragOpRef.current) || Boolean(mixDraftRef.current) || trimActiveRef.current;
+        const sameProject = incomingPath && cur.projectPath && incomingPath === cur.projectPath;
+        if (incoming && (cur.viewMode === "home" || busyInteracting || (cur.project && !sameProject))) {
+          setPendingExternalUpdate(event.payload);
+          void refreshProjects();
+          return;
+        }
         // 事件与命令可在同一批 React 更新中到达。先登记事件，避免刚切走的工程被迟到的回执覆盖。
         currentEditor.current = {
-          project: event.payload.project,
-          projectPath: event.payload.project_path,
-          viewMode: event.payload.project ? "studio" : "home",
+          project: incoming,
+          projectPath: incomingPath,
+          viewMode: incoming ? "studio" : "home",
         };
-        if (event.payload.project) {
-          setProject(event.payload.project);
-          setProjectPath(event.payload.project_path);
-          setTargetLufs(event.payload.project.target_lufs);
-          setViewMode("studio");
+        if (incoming) {
+          setProject(incoming);
+          setProjectPath(incomingPath);
+          setTargetLufs(incoming.target_lufs);
+          setPendingExternalUpdate(null);
           void refreshProjects();
-          notifyOk(`已实时同步最新工程变更（rev ${event.payload.project.revision}）`);
+          notifyOk(`已实时同步最新工程变更（rev ${incoming.revision}）`);
         } else {
           setProject(null);
           setProjectPath(null);
@@ -1321,6 +1365,7 @@ export default function LocalEditor() {
           setLoopEnabled(false);
           setHoveredDraftId(null);
           setPinnedDraftId(null);
+          setPendingExternalUpdate(null);
           setViewMode("home");
           void refreshProjects();
         }
@@ -1329,6 +1374,7 @@ export default function LocalEditor() {
     return () => {
       active = false;
       void unlistenAuthPromise.then((unlisten) => unlisten());
+      void unlistenLivePromise.then((unlisten) => unlisten());
       void unlistenPromise.then((unlisten) => unlisten());
     };
   }, [loadBootstrap, refreshScoreStatus, refreshProjects, notifyOk]);
@@ -2679,6 +2725,7 @@ export default function LocalEditor() {
     targets: snapTargetsMs, snap: snapEnabled, projectId: project?.project_id, revision: project?.revision,
     onCommit: commitTrim, cancelPlayback,
   });
+  trimActiveRef.current = Boolean(trim);
   const trackGaps = useMemo(() => videoGaps(videoClips, trim), [videoClips, trim]);
   const edgeMedia = trim?.kind === "video" ? project?.source_media.find((m) =>
     m.media_id === videoClips.find((c) => c.clip_id === trim.clip.clip_id)?.media_id) : undefined;
@@ -2785,7 +2832,7 @@ export default function LocalEditor() {
   useEffect(() => {
     if (viewMode !== "studio" || trim) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (document.querySelector("dialog[open]") || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector("dialog[open]") || e.defaultPrevented) return;
       if (e.key === "Escape" && previewExpanded) {
         setPreviewExpanded(false);
         return;
@@ -2794,6 +2841,28 @@ export default function LocalEditor() {
       const tag = target?.tagName;
       const zoomSlider = target?.classList?.contains("hm-zoom-slider");
       if ((tag === "INPUT" && !zoomSlider) || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+        return;
+      }
+      const isBareKeyC =
+        e.code === "KeyC" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat;
+      // 仅在非输入控件、无修饰键时放宽 isComposing 拦截，确保中文输入法下也能按 C 秒切原片对比（不影响 ⌘C 复制）。
+      if (isBareKeyC) {
+        e.preventDefault();
+        setAuditionMode((prev) => {
+          const next = prev === "original" ? "mix" : "original";
+          notifyOk(next === "original" ? "A 原片原声" : "B 当前混音");
+          return next;
+        });
+        return;
+      }
+      if (e.isComposing) return;
+      const isBareKeyN =
+        e.code === "KeyN" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.repeat;
+      if (isBareKeyN) {
+        e.preventDefault();
+        setPreviewExpanded(false);
+        setRightTab("ai");
+        setQuickNoteOpen(true);
         return;
       }
       if (project && !previewExpanded && !timelineFolded && !dragOp && e.shiftKey &&
@@ -2812,7 +2881,7 @@ export default function LocalEditor() {
         setPreviewExpanded((v) => !v);
         return;
       }
-      if (previewExpanded && !["Space", "ArrowLeft", "ArrowRight"].includes(e.code)) return;
+      if (previewExpanded && !["Space", "ArrowLeft", "ArrowRight", "KeyC", "KeyN"].includes(e.code)) return;
       if (
         (e.metaKey || e.ctrlKey) &&
         ((e.shiftKey && e.key.toLowerCase() === "z") || (!e.shiftKey && e.key.toLowerCase() === "y"))
@@ -3205,6 +3274,36 @@ export default function LocalEditor() {
       window.setTimeout(() => setCopiedId(""), 1800);
     } catch {
       notifyError("复制失败，请手动选中文本复制");
+    }
+  }
+
+  async function handleToggleAgentBridge(nextEnabled: boolean) {
+    if (bridgeBusy) return;
+    setBridgeBusy(true);
+    setBridgeMsg("");
+    try {
+      const res = await invoke<{
+        bridge_enabled: boolean;
+        ipc_port: number;
+      }>("editor_set_agent_bridge", { enabled: nextEnabled });
+      setBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              agent_bridge_enabled: res.bridge_enabled,
+              ipc_port: res.ipc_port,
+            }
+          : prev,
+      );
+      setBridgeMsg(
+        res.bridge_enabled
+          ? `已开启本机联动（127.0.0.1:${res.ipc_port}），huimeng edit 可实时同步`
+          : "已关闭本机联动并吊销本地会话令牌",
+      );
+    } catch (err) {
+      setBridgeMsg(publicErr(err, "切换本机联动状态失败"));
+    } finally {
+      setBridgeBusy(false);
     }
   }
 
@@ -3899,16 +3998,26 @@ export default function LocalEditor() {
               </>}
             </div>
             <div className="hm-topbar-right">
-              {bootstrap?.agent_bridge_enabled !== false && (
-                <>
-                  <button type="button" className="hm-agent-pill" onClick={() => agentDialogRef.current?.showModal()}
-                    title="连接 Codex / WorkBuddy 或查看环境诊断">
-                    <span className={bootstrap?.ipc_port ? "hm-live-dot is-alive" : "hm-live-dot"} aria-hidden="true" />
-                    Agent 连接器
-                  </button>
-                  <span className="hm-divider" aria-hidden="true" />
-                </>
+              <button type="button" className="hm-agent-pill" onClick={() => agentDialogRef.current?.showModal()}
+                title="开关本机 huimeng-cli 联动或查看环境诊断">
+                <span className={bootstrap?.agent_bridge_enabled && bootstrap?.ipc_port ? "hm-live-dot is-alive" : "hm-live-dot"} aria-hidden="true" />
+                Agent 连接器
+              </button>
+              {project && (
+                <button
+                  type="button"
+                  className="hm-btn hm-btn-sm"
+                  title="在当前播放头或选区添加审片批注 (N)"
+                  onClick={() => {
+                    setPreviewExpanded(false);
+                    setRightTab("ai");
+                    setQuickNoteOpen(true);
+                  }}
+                >
+                  打标 (N)
+                </button>
               )}
+              <span className="hm-divider" aria-hidden="true" />
           <div className="hm-polish-group">
             <button type="button" className="hm-btn hm-btn-sm"
               title={vTrack?.locked ? "请先解锁视频主轨" : polishNoticeFor(localCodexEnabled)}
@@ -4149,6 +4258,79 @@ export default function LocalEditor() {
           </div>
         </div>
       </header>
+      <LiveProgressBar
+        pointer={livePointer}
+        hasPendingExternalUpdate={Boolean(pendingExternalUpdate)}
+        pendingRevision={pendingExternalUpdate?.project?.revision ?? null}
+        selectedVersionId={selectedLiveVersionId}
+        onSelectVersion={(entry) => {
+          setSelectedLiveVersionId(entry.version_id);
+          if (entry.preview_path) {
+            const p = entry.preview_path;
+            void invoke<string | null>("editor_register_media_handle", { path: p })
+              .then((handle) => {
+                if (handle) registerMediaHandles({ [p]: handle });
+                setLiveVersionPreview({ entry, path: p });
+              })
+              .catch(() => notifyError("无法注册版本预览媒体句柄"));
+          } else {
+            notifyOk(`已切换到版本摘要：${entry.label} · rev ${entry.revision}`);
+          }
+        }}
+        onApplyPendingUpdate={() => {
+          if (!pendingExternalUpdate) return;
+          registerMediaHandles(pendingExternalUpdate.media_handles);
+          if (pendingExternalUpdate.project) {
+            setProject(pendingExternalUpdate.project);
+            setProjectPath(pendingExternalUpdate.project_path);
+            setTargetLufs(pendingExternalUpdate.project.target_lufs);
+            setViewMode("studio");
+          }
+          setPendingExternalUpdate(null);
+        }}
+        onDismissPendingUpdate={() => setPendingExternalUpdate(null)}
+        onClearStaleJob={() => {
+          void invoke<LivePointer | null>("editor_clear_stale_job")
+            .then((next) => setLivePointer(next))
+            .catch(() => {});
+        }}
+        onJumpFocusHint={(ms) => seekToTimelineMs(ms)}
+      />
+      {liveVersionPreview && bootstrap && (
+        <dialog
+          className="hm-cut-preview"
+          ref={liveVersionDialogRef}
+          aria-labelledby="hm-live-version-preview-title"
+          onClose={() => setLiveVersionPreview(null)}
+        >
+          <header>
+            <strong id="hm-live-version-preview-title">
+              版本预览：{liveVersionPreview.entry.label} · rev {liveVersionPreview.entry.revision}
+            </strong>
+            <button
+              type="button"
+              className="hm-icon-btn"
+              aria-label="关闭版本预览"
+              onClick={() => liveVersionDialogRef.current?.close()}
+            >
+              <Icon name="close" />
+            </button>
+          </header>
+          <video
+            controls
+            playsInline
+            preload="auto"
+            aria-label="历史版本预览"
+            src={buildMediaUrl(bootstrap.media_base_url, bootstrap.media_token, liveVersionPreview.path)}
+          />
+          <footer>
+            <span>{liveVersionPreview.entry.created_at}</span>
+            <button type="button" className="hm-btn" onClick={() => liveVersionDialogRef.current?.close()}>
+              关闭
+            </button>
+          </footer>
+        </dialog>
+      )}
       {cutPreview && bootstrap && <dialog className="hm-cut-preview" ref={previewDialog}
         aria-labelledby="hm-cut-preview-title" onClose={() => setCutPreview(null)}>
         <header>
@@ -5641,6 +5823,55 @@ export default function LocalEditor() {
             key={rightTab === "inspector" ? (selection ? (selection.kind === "score_cue" ? `score:${selection.index}` : selection.id) : "overview") : "ai"}>
             {rightTab === "ai" && (
               <div className="hm-pane-stack">
+                {project && (
+                  <ReviewNotesPanel
+                    projectPath={projectPath}
+                    notes={project.review_notes || []}
+                    playheadMs={playheadMs}
+                    defaultRange={loopEnabled && loopRange ? loopRange : null}
+                    defaultTarget={
+                      selection && "id" in selection
+                        ? { type: selection.kind, id: selection.id }
+                        : null
+                    }
+                    quickOpen={quickNoteOpen}
+                    onCloseQuick={() => setQuickNoteOpen(false)}
+                    onJumpMs={(ms) => seekToTimelineMs(ms)}
+                    onAddNote={async (payload) => {
+                      await runAction(
+                        "保存审片批注",
+                        () =>
+                          invoke<EditorActionResult>("editor_review_add", {
+                            startMs: payload.startMs,
+                            endMs: payload.endMs,
+                            targetType: payload.targetType,
+                            targetId: payload.targetId,
+                            category: payload.category,
+                            comment: payload.comment,
+                            author: "human",
+                          }),
+                        (res) => applyResult(res, "审片批注已保存"),
+                      );
+                    }}
+                    onResolveNote={async (noteId, status) => {
+                      await runAction(
+                        "更新批注状态",
+                        () => invoke<EditorActionResult>("editor_review_resolve", { noteId, status }),
+                        (res) => applyResult(res, "批注状态已更新"),
+                      );
+                    }}
+                    onCopyPendingSummary={(text) => {
+                      void copySnippet("review-notes", text);
+                    }}
+                    onSendToAi={(openNotes) => {
+                      const ids = openNotes.map((n) => n.note_id).join(", ");
+                      const prompt = `请使用 huimeng edit review list --status open 读取以下未处理批注并按 ID 提交返修草案：工程=${projectPath || "-"}，note_ids=[${ids}]`;
+                      void copySnippet("review-notes", prompt);
+                      notifyOk(`已复制 ${openNotes.length} 条待改批注并打开 AI 协同入口`);
+                      agentDialogRef.current?.showModal();
+                    }}
+                  />
+                )}
                 {project && (
                   <AiCopilotPanel
                     projectName={project.name}
@@ -7483,28 +7714,49 @@ export default function LocalEditor() {
             </button>
           </div>
           <p className="hm-dialog-desc">
-            外部智能体通过独立的原生 <code>hm-edit</code> CLI 与 MCP 协议直接操控本剪辑引擎（无本地模型、不上传原视频）。当本窗口开启时，Agent 提交的草案会实时推送到「AI 协同」由你审阅。
+            外部智能体统一通过 <code>huimeng-cli</code>（唯一 Skill）经本机回环接口与桌面端实时协同，不再写入独立 <code>hm-edit</code> Skill。关闭开关或退出登录会立即吊销本地会话令牌；仅关闭剪辑子窗口不断开联动。
           </p>
 
-          <div className="hm-agent-quick-install">
-            <button
-              type="button"
-              className="hm-btn hm-btn-primary"
-              onClick={() => void installAgent("codex")}
-            >
-              一键安装 Codex Skill & MCP
-            </button>
-            <button
-              type="button"
-              className="hm-btn hm-btn-primary"
-              onClick={() => void installAgent("workbuddy")}
-            >
-              一键安装 WorkBuddy Skill & MCP
-            </button>
-            <button type="button" className="hm-btn" onClick={() => void installAgent("claude")}>
-              一键安装 Claude Code Skill & MCP
-            </button>
-          </div>
+          <section className="hm-snippet-block">
+            <div className="hm-snippet-head">
+              <strong>允许本机 Agent / CLI 联动</strong>
+              <button
+                type="button"
+                className={bootstrap?.agent_bridge_enabled ? "hm-btn hm-btn-sm" : "hm-btn hm-btn-sm hm-btn-primary"}
+                disabled={bridgeBusy}
+                onClick={() => void handleToggleAgentBridge(!bootstrap?.agent_bridge_enabled)}
+              >
+                {bridgeBusy
+                  ? "切换中…"
+                  : bootstrap?.agent_bridge_enabled
+                    ? "关闭本机联动"
+                    : "开启本机联动"}
+              </button>
+            </div>
+            {bridgeMsg && <p className="hm-install-feedback">{bridgeMsg}</p>}
+          </section>
+
+          {bootstrap?.agent_setup.targets.length ? (
+            <div className="hm-agent-quick-install">
+              <button
+                type="button"
+                className="hm-btn hm-btn-primary"
+                onClick={() => void installAgent("codex")}
+              >
+                安装开发版 Codex Skill & MCP
+              </button>
+              <button
+                type="button"
+                className="hm-btn hm-btn-primary"
+                onClick={() => void installAgent("workbuddy")}
+              >
+                安装开发版 WorkBuddy Skill & MCP
+              </button>
+              <button type="button" className="hm-btn" onClick={() => void installAgent("claude")}>
+                安装开发版 Claude Code Skill & MCP
+              </button>
+            </div>
+          ) : null}
           {installFeedback && <p className="hm-install-feedback">{installFeedback}</p>}
 
           <section className="hm-snippet-block">

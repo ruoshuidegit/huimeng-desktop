@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -13,12 +13,38 @@ use url::Url;
 use uuid::Uuid;
 
 use super::ffmpeg::{build_doctor_report, ensure_preview_assets, probe_media, resolve_ffmpeg_tools};
+use super::live::{
+    self, LiveAuditStatus, LiveFocusHint, LivePhase, LivePointer, LiveProgressUpdate,
+    LiveVersionEntry,
+};
 use super::model::{
     default_archive_dir, default_project_path_for_video, editor_data_root,
     init_project_from_media_list, load_project, now_iso, save_project_atomic, EditorError,
     MediaAsset, ProjectFile,
 };
-use super::rpc::{collect_video_paths, execute_on_loaded_project, project_work_dir};
+use super::rpc::{
+    collect_video_paths, execute_on_loaded_project, project_work_dir, should_skip_save,
+};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const DESKTOP_CAPABILITIES: &[&str] = &[
+    "cloud_pull",
+    "smart_polish",
+    "script_analyze",
+    "post_finish_30fps",
+    "audio_finish",
+    "local_mrx_separate",
+    "jianying_write_local",
+    "rhythm_bpm",
+    "qc_sync",
+    "live_pointer",
+    "review_notes",
+];
+const MAX_BACKGROUND_JOBS: usize = 64;
+
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -27,9 +53,55 @@ pub struct SessionInfo {
     pub token: String,
     pub project_path: Option<String>,
     pub started_at: String,
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_uid: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_pointer_path: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// `~/.huimeng/local-engine.json`：仅声明安装/桥接与能力元数据，严禁写入任何可执行文件路径。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalEngineManifest {
+    pub schema_version: u32,
+    pub engine_version: String,
+    pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_origin: Option<String>,
+    pub bridge_enabled: bool,
+    pub capabilities: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BridgeMeta {
+    session_id: String,
+    account_uid: Option<i64>,
+    site_origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackgroundJobRecord {
+    pub job_id: String,
+    pub method: String,
+    pub status: String, // "running" | "succeeded" | "failed" | "conflict"
+    pub base_revision: Option<u64>,
+    pub result: Option<Value>,
+    pub error: Option<Value>,
+    pub started_at: String,
+    pub updated_at: String,
 }
 
 pub type StateChangeCallback = Arc<dyn Fn(Option<&Path>, Option<&ProjectFile>) + Send + Sync>;
+pub type LiveChangeCallback = Arc<dyn Fn(&LivePointer) + Send + Sync>;
+pub type WakeEditorCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct EditorRuntimeState {
     pub project_path: Option<PathBuf>,
@@ -46,14 +118,19 @@ struct MediaHandleMap {
 
 pub struct LocalServerHandle {
     pub port: u16,
-    pub token: String,
     pub media_token: String,
-    pub rpc_enabled: bool,
+    rpc_enabled: Arc<AtomicBool>,
+    active_token: Arc<RwLock<Option<String>>>,
+    bridge_meta: Arc<RwLock<BridgeMeta>>,
     pub state: Arc<Mutex<EditorRuntimeState>>,
     media_handles: Arc<Mutex<MediaHandleMap>>,
     shutdown: Arc<AtomicBool>,
     on_change: StateChangeCallback,
-    write_session: bool,
+    on_live_change: Mutex<Option<LiveChangeCallback>>,
+    on_wake_editor: Mutex<Option<WakeEditorCallback>>,
+    async_handle: Mutex<Option<tokio::runtime::Handle>>,
+    write_session: Arc<AtomicBool>,
+    jobs: Arc<Mutex<HashMap<String, BackgroundJobRecord>>>,
 }
 
 impl LocalServerHandle {
@@ -132,15 +209,184 @@ impl LocalServerHandle {
         url.to_string()
     }
 
+    pub fn set_async_handle(&self, handle: tokio::runtime::Handle) {
+        if let Ok(mut guard) = self.async_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    pub fn set_live_change(&self, cb: LiveChangeCallback) {
+        if let Ok(mut guard) = self.on_live_change.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn set_wake_editor(&self, cb: WakeEditorCallback) {
+        if let Ok(mut guard) = self.on_wake_editor.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn wake_editor_window(&self) {
+        if let Ok(guard) = self.on_wake_editor.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+    }
+
+    pub fn emit_live_pointer(&self, pointer: &LivePointer) {
+        if let Ok(guard) = self.on_live_change.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb(pointer);
+            }
+        }
+    }
+
+    pub fn is_bridge_enabled(&self) -> bool {
+        self.rpc_enabled.load(Ordering::Acquire)
+            && self
+                .active_token
+                .read()
+                .ok()
+                .is_some_and(|g| g.as_deref().is_some_and(|t| !t.is_empty()))
+    }
+
+    pub fn active_token_string(&self) -> Option<String> {
+        self.active_token.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn bridge_meta_snapshot(&self) -> (String, Option<i64>, Option<String>) {
+        if let Ok(g) = self.bridge_meta.read() {
+            (g.session_id.clone(), g.account_uid, g.site_origin.clone())
+        } else {
+            (String::new(), None, None)
+        }
+    }
+
+    pub fn update_bridge_identity(&self, account_uid: Option<i64>, site_origin: Option<String>) {
+        if let Ok(mut g) = self.bridge_meta.write() {
+            g.account_uid = account_uid;
+            g.site_origin = site_origin.clone();
+        }
+        if self.write_session.load(Ordering::Acquire) {
+            let _ = write_local_engine_manifest(self.is_bridge_enabled(), site_origin.as_deref());
+            self.sync_session_file_if_enabled();
+        }
+    }
+
+    pub fn enable_bridge(
+        &self,
+        account_uid: Option<i64>,
+        site_origin: Option<String>,
+    ) -> Result<SessionInfo, EditorError> {
+        let fresh_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let session_id = format!("sess_{}", Uuid::new_v4().simple());
+        {
+            let mut tok = self
+                .active_token
+                .write()
+                .map_err(|_| EditorError::io_error("桥接令牌锁异常"))?;
+            *tok = Some(fresh_token.clone());
+        }
+        {
+            let mut meta = self
+                .bridge_meta
+                .write()
+                .map_err(|_| EditorError::io_error("桥接元数据锁异常"))?;
+            meta.session_id = session_id.clone();
+            meta.account_uid = account_uid;
+            meta.site_origin = site_origin.clone();
+        }
+        self.rpc_enabled.store(true, Ordering::Release);
+        self.write_session.store(true, Ordering::Release);
+        let (proj_path, _) = self.snapshot();
+        let info = build_session_info(
+            self.port,
+            &fresh_token,
+            proj_path.as_deref(),
+            &session_id,
+            account_uid,
+            site_origin.clone(),
+        );
+        write_session_file_info(&info)?;
+        let _ = write_local_engine_manifest(true, site_origin.as_deref());
+        Ok(info)
+    }
+
+    pub fn disable_bridge(&self) {
+        self.rpc_enabled.store(false, Ordering::Release);
+        if let Ok(mut tok) = self.active_token.write() {
+            if let Some(ref mut s) = *tok {
+                s.clear();
+            }
+            *tok = None;
+        }
+        let origin = if let Ok(mut meta) = self.bridge_meta.write() {
+            let prev_origin = meta.site_origin.clone();
+            meta.session_id.clear();
+            meta.account_uid = None;
+            prev_origin
+        } else {
+            None
+        };
+        if self.write_session.load(Ordering::Acquire) {
+            cleanup_session_file_if_owner();
+            let _ = write_local_engine_manifest(false, origin.as_deref());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn enable_bridge_for_test(
+        &self,
+        account_uid: Option<i64>,
+        site_origin: Option<String>,
+    ) -> String {
+        let fresh_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let session_id = format!("sess_{}", Uuid::new_v4().simple());
+        {
+            let mut tok = self.active_token.write().unwrap();
+            *tok = Some(fresh_token.clone());
+        }
+        {
+            let mut meta = self.bridge_meta.write().unwrap();
+            meta.session_id = session_id;
+            meta.account_uid = account_uid;
+            meta.site_origin = site_origin;
+        }
+        // 测试不得污染或删除宿主真实 ~/.huimeng/ 会话与清单文件。
+        self.write_session.store(false, Ordering::Release);
+        self.rpc_enabled.store(true, Ordering::Release);
+        fresh_token
+    }
+
+    fn sync_session_file_if_enabled(&self) {
+        if !self.write_session.load(Ordering::Acquire) || !self.is_bridge_enabled() {
+            return;
+        }
+        let Some(token) = self.active_token_string() else {
+            return;
+        };
+        let (session_id, account_uid, site_origin) = self.bridge_meta_snapshot();
+        let (proj_path, _) = self.snapshot();
+        let info = build_session_info(
+            self.port,
+            &token,
+            proj_path.as_deref(),
+            &session_id,
+            account_uid,
+            site_origin,
+        );
+        let _ = write_session_file_info(&info);
+    }
+
     pub fn set_active_project(&self, project_path: PathBuf, project: ProjectFile) {
         {
             let mut guard = self.state.lock().unwrap();
             guard.project_path = Some(project_path.clone());
             guard.project = Some(project.clone());
         }
-        if self.write_session {
-            let _ = write_session_file(self.port, &self.token, Some(&project_path));
-        }
+        self.sync_session_file_if_enabled();
         (self.on_change)(Some(&project_path), Some(&project));
     }
 
@@ -160,21 +406,17 @@ impl LocalServerHandle {
             guard.project_path = None;
             guard.project = None;
         }
-        if self.write_session {
-            let _ = write_session_file(self.port, &self.token, None);
-        }
+        self.sync_session_file_if_enabled();
         (self.on_change)(None, None);
     }
 
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.disable_bridge();
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
             Duration::from_millis(120),
         );
-        if self.write_session {
-            cleanup_session_file_if_owner();
-        }
     }
 }
 
@@ -184,16 +426,84 @@ impl Drop for LocalServerHandle {
     }
 }
 
+pub fn local_engine_manifest_path() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    Some(home.join(".huimeng").join("local-engine.json"))
+}
+
+pub fn write_local_engine_manifest(
+    bridge_enabled: bool,
+    site_origin: Option<&str>,
+) -> Result<(), EditorError> {
+    let Some(path) = local_engine_manifest_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| EditorError::io_error(format!("创建本地引擎登记目录失败: {err}")))?;
+    }
+    let manifest = LocalEngineManifest {
+        schema_version: 1,
+        engine_version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        site_origin: site_origin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string()),
+        bridge_enabled,
+        capabilities: DESKTOP_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+        updated_at: now_iso(),
+    };
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
+    let text = serde_json::to_string_pretty(&manifest)
+        .map_err(|err| EditorError::io_error(format!("序列化本地引擎登记表失败: {err}")))?;
+    fs::write(&tmp, text)
+        .map_err(|err| EditorError::io_error(format!("写入本地引擎登记表失败: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        EditorError::io_error(format!("更新本地引擎登记表失败: {err}"))
+    })?;
+    Ok(())
+}
+
 pub fn session_file_path() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     Some(home.join(".huimeng").join("local-editor-session.json"))
 }
 
-fn write_session_file(
+fn build_session_info(
     port: u16,
     token: &str,
     project_path: Option<&Path>,
-) -> Result<(), EditorError> {
+    session_id: &str,
+    account_uid: Option<i64>,
+    site_origin: Option<String>,
+) -> SessionInfo {
+    SessionInfo {
+        pid: std::process::id(),
+        port,
+        token: token.to_string(),
+        project_path: project_path.map(|p| dunce::simplified(p).display().to_string()),
+        started_at: now_iso(),
+        protocol_version: PROTOCOL_VERSION,
+        session_id: session_id.to_string(),
+        account_uid,
+        site_origin,
+        live_pointer_path: project_path.map(|p| {
+            dunce::simplified(&live::live_pointer_path_for(p))
+                .display()
+                .to_string()
+        }),
+        capabilities: DESKTOP_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+fn write_session_file_info(payload: &SessionInfo) -> Result<(), EditorError> {
     let Some(path) = session_file_path() else {
         return Ok(());
     };
@@ -201,23 +511,21 @@ fn write_session_file(
         fs::create_dir_all(parent)
             .map_err(|err| EditorError::io_error(format!("创建会话目录失败: {err}")))?;
     }
-    let payload = SessionInfo {
-        pid: std::process::id(),
-        port,
-        token: token.to_string(),
-        project_path: project_path.map(|p| dunce::simplified(p).display().to_string()),
-        started_at: now_iso(),
-    };
-    let text = serde_json::to_string_pretty(&payload)
+    let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
+    let text = serde_json::to_string_pretty(payload)
         .map_err(|err| EditorError::io_error(format!("序列化会话文件失败: {err}")))?;
-    fs::write(&path, text)
+    fs::write(&tmp, text)
         .map_err(|err| EditorError::io_error(format!("写入会话文件失败: {err}")))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
+    fs::rename(&tmp, &path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        EditorError::io_error(format!("原子更新会话文件失败: {err}"))
+    })?;
     Ok(())
 }
 
@@ -261,7 +569,16 @@ fn start_local_server_with_options(
         .local_addr()
         .map_err(|err| EditorError::io_error(format!("获取监听端口失败: {err}")))?
         .port();
-    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token = if rpc_enabled {
+        Some(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()))
+    } else {
+        None
+    };
+    let session_id = if rpc_enabled {
+        format!("sess_{}", Uuid::new_v4().simple())
+    } else {
+        String::new()
+    };
     let media_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let state = Arc::new(Mutex::new(EditorRuntimeState {
         project_path: None,
@@ -269,19 +586,31 @@ fn start_local_server_with_options(
     }));
     let shutdown = Arc::new(AtomicBool::new(false));
     if write_session {
-        write_session_file(port, &token, None)?;
+        if let Some(ref tok) = token {
+            let info = build_session_info(port, tok, None, &session_id, None, None);
+            write_session_file_info(&info)?;
+        }
     }
 
     let handle = Arc::new(LocalServerHandle {
         port,
-        token: token.clone(),
         media_token,
-        rpc_enabled,
+        rpc_enabled: Arc::new(AtomicBool::new(rpc_enabled)),
+        active_token: Arc::new(RwLock::new(token)),
+        bridge_meta: Arc::new(RwLock::new(BridgeMeta {
+            session_id,
+            account_uid: None,
+            site_origin: None,
+        })),
         state: Arc::clone(&state),
         media_handles: Arc::new(Mutex::new(MediaHandleMap::default())),
         shutdown: Arc::clone(&shutdown),
         on_change,
-        write_session,
+        on_live_change: Mutex::new(None),
+        on_wake_editor: Mutex::new(None),
+        async_handle: Mutex::new(None),
+        write_session: Arc::new(AtomicBool::new(write_session)),
+        jobs: Arc::new(Mutex::new(HashMap::new())),
     });
 
     let server_handle = Arc::clone(&handle);
@@ -461,13 +790,13 @@ fn graceful_close(stream: &mut TcpStream) {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::io::Result<()> {
+fn handle_connection(mut stream: TcpStream, server: &Arc<LocalServerHandle>) -> std::io::Result<()> {
     let res = handle_connection_inner(&mut stream, server);
     graceful_close(&mut stream);
     res
 }
 
-fn handle_connection_inner(stream: &mut TcpStream, server: &LocalServerHandle) -> std::io::Result<()> {
+fn handle_connection_inner(stream: &mut TcpStream, server: &Arc<LocalServerHandle>) -> std::io::Result<()> {
     // Accepted sockets on macOS and Windows inherit non-blocking mode from a non-blocking TcpListener.
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -585,10 +914,16 @@ fn handle_connection_inner(stream: &mut TcpStream, server: &LocalServerHandle) -
     let path = parsed_url.path();
 
     if path == "/health" {
+        // 严格保持最小未鉴权探活字段，严禁暴露 account_uid / site_origin 或工程信息。
         return write_json_response(
             stream,
             200,
-            &json!({"ok": true, "pid": std::process::id(), "port": server.port}),
+            &json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "port": server.port,
+                "protocol_version": PROTOCOL_VERSION
+            }),
             cors_origin,
         );
     }
@@ -666,21 +1001,25 @@ fn handle_connection_inner(stream: &mut TcpStream, server: &LocalServerHandle) -
         );
     }
 
-    if !server.rpc_enabled {
+    if !server.rpc_enabled.load(Ordering::Acquire) {
         return write_json_response(
             stream,
             403,
-            &EditorError::new("FORBIDDEN", 403, "当前商业桌面版未启用外部 RPC 接口").to_json_value(),
+            &EditorError::new("FORBIDDEN", 403, "当前商业桌面版未启用本机 Agent / CLI 联动").to_json_value(),
             cors_origin,
         );
     }
 
     // All /api/* endpoints strictly require RPC Bearer token (media_token is rejected).
-    let authorized = auth_header
-        .as_deref()
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .is_some_and(|t| ct_str_eq(t, server.token.as_str()));
+    let expected_token = server.active_token_string();
+    let authorized = match expected_token.as_deref() {
+        Some(exp) if !exp.is_empty() => auth_header
+            .as_deref()
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .is_some_and(|t| ct_str_eq(t, exp)),
+        _ => false,
+    };
     if !authorized {
         return write_json_response(
             stream,
@@ -690,12 +1029,22 @@ fn handle_connection_inner(stream: &mut TcpStream, server: &LocalServerHandle) -
         );
     }
 
+    if path == "/api/live" && http_method == "GET" {
+        let (proj_path, _) = server.snapshot();
+        let ptr = proj_path.as_deref().and_then(live::read_live_pointer);
+        return write_json_response(stream, 200, &json!({ "live_pointer": ptr }), cors_origin);
+    }
+
     if path == "/api/state" && http_method == "GET" {
         let (proj_path, proj) = server.snapshot();
+        let (_, account_uid, site_origin) = server.bridge_meta_snapshot();
         return write_json_response(
             stream,
             200,
             &json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "account_uid": account_uid,
+                "site_origin": site_origin,
                 "project_path": proj_path.map(|p| p.display().to_string()),
                 "project": proj
             }),
@@ -743,14 +1092,148 @@ fn handle_connection_inner(stream: &mut TcpStream, server: &LocalServerHandle) -
 }
 
 fn dispatch_live_rpc(
-    server: &LocalServerHandle,
+    server: &Arc<LocalServerHandle>,
     method: &str,
     params: &Value,
 ) -> Result<Value, EditorError> {
     if method == "doctor" {
         let report = build_doctor_report(Some(server.port));
-        return serde_json::to_value(report)
-            .map_err(|e| EditorError::io_error(format!("序列化诊断信息失败: {e}")));
+        let mut val = serde_json::to_value(report)
+            .map_err(|e| EditorError::io_error(format!("序列化诊断信息失败: {e}")))?;
+        let (_, account_uid, site_origin) = server.bridge_meta_snapshot();
+        let (proj_path, proj) = server.snapshot();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("protocol_version".into(), json!(PROTOCOL_VERSION));
+            obj.insert("bridge_enabled".into(), json!(server.is_bridge_enabled()));
+            obj.insert("account_uid".into(), json!(account_uid));
+            obj.insert("site_origin".into(), json!(site_origin));
+            obj.insert("capabilities".into(), json!(DESKTOP_CAPABILITIES));
+            obj.insert(
+                "active_project_path".into(),
+                json!(proj_path.map(|p| dunce::simplified(&p).display().to_string())),
+            );
+            obj.insert(
+                "active_cloud_binding".into(),
+                proj.and_then(|p| p.cloud_binding)
+                    .map(|b| serde_json::to_value(b).unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null),
+            );
+        }
+        return Ok(val);
+    }
+    if method == "window.open" {
+        server.wake_editor_window();
+        return Ok(json!({ "opened": true }));
+    }
+    if method == "live.progress" {
+        let (proj_path, proj) = server.snapshot();
+        let Some(p) = proj_path else {
+            return Err(EditorError::not_found("当前未打开工程"));
+        };
+        let Some(pr) = proj else {
+            return Err(EditorError::not_found("当前未加载有效工程"));
+        };
+        let phase = params["phase"]
+            .as_str()
+            .and_then(|s| serde_json::from_value::<LivePhase>(json!(s)).ok());
+        let audit_status = params["audit_status"]
+            .as_str()
+            .and_then(|s| serde_json::from_value::<LiveAuditStatus>(json!(s)).ok());
+        let focus_hint = if params["focus_hint"].is_object() {
+            serde_json::from_value::<LiveFocusHint>(params["focus_hint"].clone()).ok()
+        } else {
+            None
+        };
+        let ptr = live::update_live_progress(
+            &p,
+            &pr.project_id,
+            pr.revision,
+            LiveProgressUpdate {
+                phase,
+                audit_status,
+                job_id: params["job_id"].as_str(),
+                label: params["label"].as_str(),
+                stage: params["stage"].as_str(),
+                progress_pct: params["progress_pct"].as_u64().map(|v| v.min(100) as u8),
+                owner_pid: params["owner_pid"].as_u64().map(|v| v as u32),
+                clear_job: params["clear_job"].as_bool().unwrap_or(false),
+                focus_hint,
+            },
+        )?;
+        server.emit_live_pointer(&ptr);
+        return serde_json::to_value(ptr)
+            .map_err(|e| EditorError::io_error(format!("序列化实时状态失败: {e}")));
+    }
+    if method == "live.publish" {
+        let (proj_path, proj) = server.snapshot();
+        let Some(p) = proj_path else {
+            return Err(EditorError::not_found("当前未打开工程"));
+        };
+        let Some(pr) = proj else {
+            return Err(EditorError::not_found("当前未加载有效工程"));
+        };
+        let rev = params["revision"].as_u64().unwrap_or(pr.revision);
+        let entry = LiveVersionEntry {
+            version_id: params["version_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("rev_{rev}")),
+            label: params["label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("最新版本")
+                .to_string(),
+            revision: rev,
+            kind: params["kind"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("applied_edit")
+                .to_string(),
+            created_at: now_iso(),
+            preview_path: params["preview_path"].as_str().map(ToString::to_string),
+        };
+        let phase = params["phase"]
+            .as_str()
+            .and_then(|s| serde_json::from_value::<LivePhase>(json!(s)).ok())
+            .unwrap_or(LivePhase::ReviewReady);
+        let audit_status = params["audit_status"]
+            .as_str()
+            .and_then(|s| serde_json::from_value::<LiveAuditStatus>(json!(s)).ok())
+            .unwrap_or(LiveAuditStatus::Auditing);
+        let focus_hint = if params["focus_hint"].is_object() {
+            serde_json::from_value::<LiveFocusHint>(params["focus_hint"].clone()).ok()
+        } else {
+            None
+        };
+        let ptr = live::publish_live_version(
+            &p,
+            &pr.project_id,
+            entry,
+            phase,
+            audit_status,
+            focus_hint,
+            params["clear_job"].as_bool().unwrap_or(true),
+        )?;
+        server.emit_live_pointer(&ptr);
+        return serde_json::to_value(ptr)
+            .map_err(|e| EditorError::io_error(format!("序列化发布状态失败: {e}")));
+    }
+    if method == "job.status" {
+        let job_id = params["job_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| EditorError::invalid_input("缺少必填参数: job_id"))?;
+        let guard = server.jobs.lock().unwrap();
+        let Some(rec) = guard.get(job_id) else {
+            return Err(EditorError::not_found(format!("未找到后台作业: {job_id}")));
+        };
+        return serde_json::to_value(rec)
+            .map_err(|e| EditorError::io_error(format!("序列化作业状态失败: {e}")));
+    }
+    if method == "job.start" {
+        return start_background_job(server, params);
     }
     if method == "dub.status" {
         let report = super::dubbing::build_dub_status_report();
@@ -885,6 +1368,9 @@ fn dispatch_live_rpc(
             }
         }
         server.set_active_project(target_path.clone(), proj.clone());
+        if params["focus"].as_bool().unwrap_or(true) {
+            server.wake_editor_window();
+        }
         return Ok(json!({
             "project_path": dunce::simplified(&target_path).display().to_string(),
             "project": proj
@@ -912,6 +1398,9 @@ fn dispatch_live_rpc(
         let _ = ensure_preview_assets(&tools, &mut proj, &project_work_dir(&target_path));
         save_project_atomic(&target_path, &proj)?;
         server.set_active_project(target_path.clone(), proj.clone());
+        if params["focus"].as_bool().unwrap_or(true) {
+            server.wake_editor_window();
+        }
         return Ok(json!({
             "project_path": dunce::simplified(&target_path).display().to_string(),
             "project": proj
@@ -929,16 +1418,585 @@ fn dispatch_live_rpc(
     };
 
     let result = execute_on_loaded_project(method, params, &mut project, &proj_path)?;
-    let is_dry_run = params["dry_run"].as_bool() == Some(true);
-    let skip_save = matches!(method, "project.inspect" | "score.cue_sheet" | "music.plan")
-        || (is_dry_run && matches!(method, "score.submit" | "score.separate"));
-    if !skip_save {
+    if !should_skip_save(method, params) {
         save_project_atomic(&proj_path, &project)?;
         guard.project = Some(project.clone());
         drop(guard);
         (server.on_change)(Some(&proj_path), Some(&project));
     }
     Ok(result)
+}
+
+fn store_job_record(server: &LocalServerHandle, record: BackgroundJobRecord) {
+    let mut guard = server.jobs.lock().unwrap();
+    if guard.len() >= MAX_BACKGROUND_JOBS && !guard.contains_key(&record.job_id) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .filter(|(_, v)| v.status != "running")
+            .min_by(|a, b| a.1.updated_at.cmp(&b.1.updated_at))
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(record.job_id.clone(), record);
+}
+
+fn finish_job_record(
+    server: &LocalServerHandle,
+    job_id: &str,
+    status: &str,
+    result: Option<Value>,
+    error: Option<Value>,
+) {
+    let mut guard = server.jobs.lock().unwrap();
+    if let Some(rec) = guard.get_mut(job_id) {
+        rec.status = status.to_string();
+        rec.result = result;
+        rec.error = error;
+        rec.updated_at = now_iso();
+    }
+}
+
+fn start_background_job(
+    server: &Arc<LocalServerHandle>,
+    params: &Value,
+) -> Result<Value, EditorError> {
+    let job_method = params["method"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EditorError::invalid_input("缺少必填参数: method"))?
+        .to_string();
+    let job_params = if params["params"].is_object() {
+        params["params"].clone()
+    } else {
+        json!({})
+    };
+
+    match job_method.as_str() {
+        "polish.analyze" | "script.analyze" => {
+            super::entitlement::require_commercial_feature("ai_cloud_polish")?;
+        }
+        "render.post_finish" => {
+            super::entitlement::require_commercial_feature("export_clean_mp4")?;
+        }
+        "export.jianying" => {
+            super::entitlement::require_commercial_feature("export_jianying")?;
+        }
+        "cloud.pull" | "cloud.sync" | "render.mp4" | "score.separate_local" | "qc.check" | "sync.check" => {}
+        other => {
+            return Err(EditorError::invalid_input(format!(
+                "不支持作为后台作业执行的方法: {other}"
+            )));
+        }
+    }
+
+    let job_id = format!("job_{}", Uuid::new_v4().simple());
+    let now = now_iso();
+
+    // 独立异步拉片作业无需先打开工程，通过注入的 Tokio Handle 执行。
+    if job_method == "cloud.pull" {
+        let rt = server
+            .async_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| EditorError::io_error("当前运行时未绑定异步执行器，无法发起云端拉片"))?;
+        let req_project_id = job_params["project_id"]
+            .as_i64()
+            .ok_or_else(|| EditorError::invalid_input("缺少必填整数参数: project_id"))?;
+        let project_title = job_params["project_title"]
+            .as_str()
+            .unwrap_or("未命名短剧")
+            .to_string();
+        let episode_id = job_params["episode_id"].as_i64();
+        let scope: super::cloud::ClipScope = job_params["clip_scope"]
+            .as_str()
+            .and_then(|s| serde_json::from_value(json!(s)).ok())
+            .unwrap_or(super::cloud::ClipScope::PreferSelected);
+        let focus = job_params["focus"].as_bool().unwrap_or(true);
+        if focus {
+            server.wake_editor_window();
+        }
+        store_job_record(
+            server,
+            BackgroundJobRecord {
+                job_id: job_id.clone(),
+                method: job_method.clone(),
+                status: "running".into(),
+                base_revision: None,
+                result: None,
+                error: None,
+                started_at: now.clone(),
+                updated_at: now,
+            },
+        );
+        let srv = Arc::clone(server);
+        let jid = job_id.clone();
+        rt.spawn(async move {
+            let episodes = match super::cloud::cloud_list_episodes(req_project_id, None).await {
+                Ok(list) => match episode_id {
+                    Some(eid) => list.into_iter().filter(|e| e.id == eid).collect::<Vec<_>>(),
+                    None => list,
+                },
+                Err(err) => {
+                    finish_job_record(&srv, &jid, "failed", None, Some(err.to_json_value()));
+                    return;
+                }
+            };
+            if episodes.is_empty() {
+                finish_job_record(
+                    &srv,
+                    &jid,
+                    "failed",
+                    None,
+                    Some(EditorError::not_found("未找到可拉取的分集").to_json_value()),
+                );
+                return;
+            }
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            match super::cloud::cloud_pull_episodes(
+                super::cloud::CloudPullRequest {
+                    project_id: req_project_id,
+                    project_title,
+                    episodes,
+                    scope,
+                    mode: super::cloud::PullMode::PerEpisode,
+                },
+                None,
+                cancel_flag,
+                |_| {},
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let path = PathBuf::from(&outcome.opened_project_path);
+                    srv.set_active_project(path.clone(), outcome.opened_project.clone());
+                    if let Ok(ptr) = live::publish_live_version(
+                        &path,
+                        &outcome.opened_project.project_id,
+                        LiveVersionEntry {
+                            version_id: format!("rev_{}", outcome.opened_project.revision),
+                            label: "云端拉片初版".into(),
+                            revision: outcome.opened_project.revision,
+                            kind: "cloud_pull".into(),
+                            created_at: now_iso(),
+                            preview_path: None,
+                        },
+                        LivePhase::ReviewReady,
+                        LiveAuditStatus::Auditing,
+                        None,
+                        true,
+                    ) {
+                        srv.emit_live_pointer(&ptr);
+                    }
+                    finish_job_record(
+                        &srv,
+                        &jid,
+                        "succeeded",
+                        Some(json!({
+                            "project_path": outcome.opened_project_path,
+                            "project_id": outcome.opened_project.project_id,
+                            "revision": outcome.opened_project.revision,
+                            "total_clips": outcome.total_clips,
+                            "total_skipped_clips": outcome.total_skipped_clips,
+                            "cloud_binding": outcome.opened_project.cloud_binding,
+                        })),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    finish_job_record(&srv, &jid, "failed", None, Some(err.to_json_value()));
+                }
+            }
+        });
+        return Ok(json!({ "job_id": job_id, "status": "running", "base_revision": Value::Null }));
+    }
+
+    if job_method == "cloud.sync" {
+        let rt = server
+            .async_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| EditorError::io_error("当前运行时未绑定异步执行器，无法发起云端同步"))?;
+        let (base_path, base_revision, proj_id) = {
+            let guard = server.state.lock().unwrap();
+            let Some(p) = guard.project_path.clone() else {
+                return Err(EditorError::not_found("当前未打开工程"));
+            };
+            let Some(pr) = guard.project.as_ref() else {
+                return Err(EditorError::not_found("当前未加载有效工程"));
+            };
+            (p, pr.revision, pr.project_id.clone())
+        };
+        if let Some(exp) = job_params["expected_revision"].as_u64() {
+            if exp != base_revision {
+                return Err(EditorError::revision_conflict(exp, base_revision));
+            }
+        }
+        let episode_id = job_params["episode_id"].as_i64();
+        let refresh_score_plan = job_params["refresh_score_plan"].as_bool().unwrap_or(true);
+        let refresh_subtitles = job_params["refresh_subtitles"].as_bool().unwrap_or(false);
+        store_job_record(
+            server,
+            BackgroundJobRecord {
+                job_id: job_id.clone(),
+                method: job_method.clone(),
+                status: "running".into(),
+                base_revision: Some(base_revision),
+                result: None,
+                error: None,
+                started_at: now.clone(),
+                updated_at: now,
+            },
+        );
+        if let Ok(ptr) = live::update_live_progress(
+            &base_path,
+            &proj_id,
+            base_revision,
+            LiveProgressUpdate {
+                phase: Some(LivePhase::Preparing),
+                audit_status: Some(LiveAuditStatus::Auditing),
+                job_id: Some(&job_id),
+                label: Some("cloud.sync"),
+                stage: Some("running"),
+                progress_pct: Some(5),
+                owner_pid: Some(std::process::id()),
+                clear_job: false,
+                focus_hint: None,
+            },
+        ) {
+            server.emit_live_pointer(&ptr);
+        }
+        let srv = Arc::clone(server);
+        let jid = job_id.clone();
+        rt.spawn(async move {
+            match super::cloud::cloud_sync_project_episodes(
+                &base_path,
+                episode_id,
+                refresh_score_plan,
+                refresh_subtitles,
+                None,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let (same_proj, cur_rev) = {
+                        let guard = srv.state.lock().unwrap();
+                        (
+                            guard.project_path.as_deref() == Some(base_path.as_path()),
+                            guard.project.as_ref().map(|p| p.revision).unwrap_or(0),
+                        )
+                    };
+                    if !same_proj || cur_rev != base_revision {
+                        let err = EditorError::revision_conflict(base_revision, cur_rev);
+                        if let Ok(Some(ptr)) = live::clear_stale_job(&base_path) {
+                            srv.emit_live_pointer(&ptr);
+                        }
+                        finish_job_record(&srv, &jid, "conflict", None, Some(err.to_json_value()));
+                        return;
+                    }
+                    srv.set_active_project(base_path.clone(), outcome.project.clone());
+                    if let Ok(ptr) = live::publish_live_version(
+                        &base_path,
+                        &outcome.project.project_id,
+                        LiveVersionEntry {
+                            version_id: format!("rev_{}", outcome.project.revision),
+                            label: "云端同步更新".into(),
+                            revision: outcome.project.revision,
+                            kind: "cloud_sync".into(),
+                            created_at: now_iso(),
+                            preview_path: None,
+                        },
+                        LivePhase::ReviewReady,
+                        LiveAuditStatus::Passed,
+                        None,
+                        true,
+                    ) {
+                        srv.emit_live_pointer(&ptr);
+                    }
+                    finish_job_record(
+                        &srv,
+                        &jid,
+                        "succeeded",
+                        Some(json!({
+                            "added_clips": outcome.added_clips,
+                            "updated_subtitles": outcome.updated_subtitles,
+                            "updated_score_plan": outcome.updated_score_plan,
+                            "updated_project_score": outcome.updated_project_score,
+                            "revision": outcome.project.revision,
+                        })),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    if let Ok(Some(ptr)) = live::clear_stale_job(&base_path) {
+                        srv.emit_live_pointer(&ptr);
+                    }
+                    finish_job_record(&srv, &jid, "failed", None, Some(err.to_json_value()));
+                }
+            }
+        });
+        return Ok(json!({
+            "job_id": job_id,
+            "status": "running",
+            "base_revision": base_revision
+        }));
+    }
+
+    // 瞬时持锁拍摄只读快照并立刻放锁，绝不在后台计算/网络期间阻塞人类审片或批注写入。
+    let (base_path, mut snapshot_proj) = {
+        let guard = server.state.lock().unwrap();
+        let Some(p) = guard.project_path.clone() else {
+            return Err(EditorError::not_found("当前未打开工程"));
+        };
+        let Some(pr) = guard.project.clone() else {
+            return Err(EditorError::not_found("当前未加载有效工程"));
+        };
+        (p, pr)
+    };
+    let base_revision = snapshot_proj.revision;
+    if let Some(exp) = job_params["expected_revision"].as_u64() {
+        if exp != base_revision {
+            return Err(EditorError::revision_conflict(exp, base_revision));
+        }
+    }
+
+    store_job_record(
+        server,
+        BackgroundJobRecord {
+            job_id: job_id.clone(),
+            method: job_method.clone(),
+            status: "running".into(),
+            base_revision: Some(base_revision),
+            result: None,
+            error: None,
+            started_at: now.clone(),
+            updated_at: now,
+        },
+    );
+    if let Ok(ptr) = live::update_live_progress(
+        &base_path,
+        &snapshot_proj.project_id,
+        base_revision,
+        LiveProgressUpdate {
+            phase: Some(LivePhase::Preparing),
+            audit_status: Some(LiveAuditStatus::Auditing),
+            job_id: Some(&job_id),
+            label: Some(job_method.as_str()),
+            stage: Some("running"),
+            progress_pct: Some(5),
+            owner_pid: Some(std::process::id()),
+            clear_job: false,
+            focus_hint: None,
+        },
+    ) {
+        server.emit_live_pointer(&ptr);
+    }
+
+    let srv = Arc::clone(server);
+    let jid = job_id.clone();
+    std::thread::Builder::new()
+        .name(format!("hm-job-{}", &jid[..jid.len().min(12)]))
+        .spawn(move || {
+            let outcome: Result<Value, EditorError> = match job_method.as_str() {
+                "polish.analyze" => {
+                    let strategy: super::speed_policy::SpeedStrategy =
+                        serde_json::from_value(job_params["strategy"].clone()).unwrap_or_default();
+                    super::smart_polish::generate_active(
+                        &srv,
+                        &snapshot_proj.project_id,
+                        base_revision,
+                        &strategy,
+                    )
+                    .map(|(_, proj, data)| {
+                        if let Ok(ptr) = live::publish_live_version(
+                            &base_path,
+                            &proj.project_id,
+                            LiveVersionEntry {
+                                version_id: format!("rev_{}", proj.revision),
+                                label: "精剪草案".into(),
+                                revision: proj.revision,
+                                kind: "draft_snapshot".into(),
+                                created_at: now_iso(),
+                                preview_path: None,
+                            },
+                            LivePhase::ReviewReady,
+                            LiveAuditStatus::Auditing,
+                            None,
+                            true,
+                        ) {
+                            srv.emit_live_pointer(&ptr);
+                        }
+                        data
+                    })
+                }
+                "script.analyze" => {
+                    let text = job_params["script_text"].as_str().unwrap_or("");
+                    let name = job_params["source_name"].as_str().unwrap_or("script.txt");
+                    super::script_analysis::analyze_active(
+                        &srv,
+                        &snapshot_proj.project_id,
+                        base_revision,
+                        name,
+                        text,
+                    )
+                    .and_then(|ctx| {
+                        let val = serde_json::to_value(ctx)
+                            .map_err(|e| EditorError::io_error(format!("序列化剧本定调失败: {e}")))?;
+                        if let Ok(ptr) = live::update_live_progress(
+                            &base_path,
+                            &snapshot_proj.project_id,
+                            base_revision,
+                            LiveProgressUpdate {
+                                phase: Some(LivePhase::ReviewReady),
+                                audit_status: Some(LiveAuditStatus::Passed),
+                                job_id: Some(&jid),
+                                label: Some("剧本定调完成"),
+                                stage: Some("done"),
+                                progress_pct: Some(100),
+                                owner_pid: Some(std::process::id()),
+                                clear_job: true,
+                                focus_hint: None,
+                            },
+                        ) {
+                            srv.emit_live_pointer(&ptr);
+                        }
+                        Ok(val)
+                    })
+                }
+                "qc.check" | "sync.check" => {
+                    let video_raw = job_params["video_path"].as_str().unwrap_or("");
+                    if video_raw.trim().is_empty() {
+                        Err(EditorError::invalid_input("缺少必填参数: video_path"))
+                    } else {
+                        let apply = job_params["apply"].as_bool().unwrap_or(false);
+                        super::av_sync::run(
+                            Some(&snapshot_proj),
+                            Some(&base_path),
+                            Path::new(video_raw),
+                            None,
+                            apply,
+                            || Ok(()),
+                        )
+                        .and_then(|rep| {
+                            let val = serde_json::to_value(&rep)
+                                .map_err(|e| EditorError::io_error(format!("序列化质检结果失败: {e}")))?;
+                            if let Ok(ptr) = live::update_live_progress(
+                                &base_path,
+                                &snapshot_proj.project_id,
+                                base_revision,
+                                LiveProgressUpdate {
+                                    phase: Some(LivePhase::Finalized),
+                                    audit_status: Some(if matches!(
+                                        rep.status,
+                                        super::av_sync::SyncStatus::Aligned
+                                            | super::av_sync::SyncStatus::Corrected
+                                    ) {
+                                        LiveAuditStatus::Passed
+                                    } else {
+                                        LiveAuditStatus::IssuesFound
+                                    }),
+                                    job_id: Some(&jid),
+                                    label: Some("质检完成"),
+                                    stage: Some("done"),
+                                    progress_pct: Some(100),
+                                    owner_pid: Some(std::process::id()),
+                                    clear_job: true,
+                                    focus_hint: None,
+                                },
+                            ) {
+                                srv.emit_live_pointer(&ptr);
+                            }
+                            Ok(val)
+                        })
+                    }
+                }
+                "render.mp4" | "render.post_finish" | "export.jianying" | "score.separate_local" => {
+                    match execute_on_loaded_project(&job_method, &job_params, &mut snapshot_proj, &base_path) {
+                        Ok(data) => {
+                            // 仅在 revision 未被人类并发修改时提交回写；冲突返回 REVISION_CONFLICT，不覆盖人类手改。
+                            let mut guard = srv.state.lock().unwrap();
+                            let same_proj = guard.project_path.as_deref() == Some(base_path.as_path());
+                            let cur_rev = guard.project.as_ref().map(|p| p.revision).unwrap_or(0);
+                            if !same_proj || cur_rev != base_revision {
+                                drop(guard);
+                                let err = EditorError::revision_conflict(base_revision, cur_rev);
+                                finish_job_record(&srv, &jid, "conflict", None, Some(err.to_json_value()));
+                                let _ = live::clear_stale_job(&base_path);
+                                return;
+                            }
+                            if !should_skip_save(&job_method, &job_params) {
+                                if let Err(err) = save_project_atomic(&base_path, &snapshot_proj) {
+                                    drop(guard);
+                                    finish_job_record(&srv, &jid, "failed", None, Some(err.to_json_value()));
+                                    return;
+                                }
+                                guard.project = Some(snapshot_proj.clone());
+                                drop(guard);
+                                (srv.on_change)(Some(&base_path), Some(&snapshot_proj));
+                            } else {
+                                drop(guard);
+                            }
+                            let out_preview = data["output_path"].as_str().map(ToString::to_string);
+                            if let Ok(ptr) = live::publish_live_version(
+                                &base_path,
+                                &snapshot_proj.project_id,
+                                LiveVersionEntry {
+                                    version_id: format!("rev_{}", snapshot_proj.revision),
+                                    label: if job_method == "render.post_finish" {
+                                        "30fps 精修成片".into()
+                                    } else {
+                                        "最新导出".into()
+                                    },
+                                    revision: snapshot_proj.revision,
+                                    kind: job_method.clone(),
+                                    created_at: now_iso(),
+                                    preview_path: out_preview,
+                                },
+                                LivePhase::Finalized,
+                                LiveAuditStatus::Passed,
+                                None,
+                                true,
+                            ) {
+                                srv.emit_live_pointer(&ptr);
+                            }
+                            Ok(data)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Err(EditorError::invalid_input(format!("未实现的后台作业: {job_method}"))),
+            };
+
+            match outcome {
+                Ok(val) => {
+                    finish_job_record(&srv, &jid, "succeeded", Some(val), None);
+                }
+                Err(err) => {
+                    let st = if err.code == "REVISION_CONFLICT" || err.code == "PROJECT_CHANGED" {
+                        "conflict"
+                    } else {
+                        "failed"
+                    };
+                    if let Ok(ptr) = live::clear_stale_job(&base_path) {
+                        if let Some(p) = ptr {
+                            srv.emit_live_pointer(&p);
+                        }
+                    }
+                    finish_job_record(&srv, &jid, st, None, Some(err.to_json_value()));
+                }
+            }
+        })
+        .map_err(|e| EditorError::io_error(format!("启动后台作业线程失败: {e}")))?;
+
+    Ok(json!({
+        "job_id": job_id,
+        "status": "running",
+        "base_revision": base_revision
+    }))
 }
 
 fn is_path_allowlisted(canonical: &Path, server: &LocalServerHandle) -> bool {
@@ -1240,6 +2298,30 @@ mod tests {
         let srv = start_local_server_ephemeral(Arc::new(|_, _| {})).unwrap();
         srv.set_active_project(proj_path, proj);
 
+        // Minimal unauthenticated /health payload must expose only liveness fields.
+        let mut sh = TcpStream::connect(format!("127.0.0.1:{}", srv.port)).unwrap();
+        sh.write_all(
+            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", srv.port)
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut rh = String::new();
+        sh.read_to_string(&mut rh).unwrap();
+        assert!(rh.starts_with("HTTP/1.1 200 OK"));
+        let (_, health_body) = rh.split_once("\r\n\r\n").unwrap();
+        let health_json: serde_json::Value = serde_json::from_str(health_body).unwrap();
+        let mut keys: Vec<&str> = health_json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["ok", "pid", "port", "protocol_version"]);
+        assert!(health_json.get("account_uid").is_none());
+        assert!(health_json.get("site_origin").is_none());
+        assert!(health_json.get("token").is_none());
+
         // Unauthorized RPC must return 401.
         let mut s1 = TcpStream::connect(format!("127.0.0.1:{}", srv.port)).unwrap();
         s1.write_all(
@@ -1288,7 +2370,8 @@ mod tests {
         assert!(rm.starts_with("HTTP/1.1 401"));
 
         // RPC token must NOT grant access to /media.
-        let bad_media = format!("/media/h/{}/clip.mp4?token={}", "0".repeat(32), srv.token);
+        let rpc_tok = srv.active_token_string().unwrap();
+        let bad_media = format!("/media/h/{}/clip.mp4?token={}", "0".repeat(32), rpc_tok);
         let mut sr = TcpStream::connect(format!("127.0.0.1:{}", srv.port)).unwrap();
         sr.write_all(
             format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", bad_media, srv.port)
@@ -1390,6 +2473,211 @@ mod tests {
         let mut r_big = String::new();
         s_big.read_to_string(&mut r_big).unwrap();
         assert!(r_big.starts_with("HTTP/1.1 431"), "expected 431 got: {r_big}");
+
+        srv.stop();
+    }
+
+    fn send_raw_http(port: u16, req: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, body.to_string())
+    }
+
+    fn make_test_project(dir: &Path) -> (PathBuf, ProjectFile) {
+        let video = dir.join("clip.mp4");
+        fs::write(&video, b"0123456789ABCDEF").unwrap();
+        let proj_path = dir.join("project.hmproj.json");
+        let proj = super::super::model::init_project_from_media(
+            Some("BridgeTest".into()),
+            super::super::model::MediaAsset {
+                media_id: "m1".into(),
+                path: video.display().to_string(),
+                duration_ms: 1000,
+                width: 720,
+                height: 1280,
+                fps: 30.0,
+                has_audio: false,
+                size_bytes: 16,
+                sha256_prefix: "123".into(),
+                preview: None,
+            },
+        );
+        save_project_atomic(&proj_path, &proj).unwrap();
+        (proj_path, proj)
+    }
+
+    #[test]
+    fn bridge_disabled_blocks_rpc_and_live_and_token_rotation_revokes_old_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (proj_path, proj) = make_test_project(dir.path());
+        let srv = start_local_server_ephemeral(Arc::new(|_, _| {})).unwrap();
+        srv.set_active_project(proj_path, proj);
+
+        srv.disable_bridge();
+        let (c_live, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_live, 403);
+        let rpc_body = r#"{"method":"doctor","params":{}}"#;
+        let (c_rpc, _) = send_raw_http(
+            srv.port,
+            &format!(
+                "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.port, rpc_body.len(), rpc_body
+            ),
+        );
+        assert_eq!(c_rpc, 403);
+        let (c_health, health_body) = send_raw_http(
+            srv.port,
+            &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_health, 200);
+        let health_json: serde_json::Value = serde_json::from_str(&health_body).unwrap();
+        let mut hkeys: Vec<&str> = health_json.as_object().unwrap().keys().map(String::as_str).collect();
+        hkeys.sort_unstable();
+        assert_eq!(hkeys, vec!["ok", "pid", "port", "protocol_version"]);
+
+        let tok1 = srv.enable_bridge_for_test(Some(42), Some("https://tapxflow.com".into()));
+        let (c_bad_host, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: evil.example:{}\r\nAuthorization: Bearer {tok1}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_bad_host, 403);
+        let (c_bad_origin, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {tok1}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_bad_origin, 403);
+        let (c_no_auth, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_no_auth, 401);
+        let (c_wrong_auth, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer bad_tok\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_wrong_auth, 401);
+        let (c_media_auth, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", srv.port, srv.media_token),
+        );
+        assert_eq!(c_media_auth, 401);
+        let (c_ok_live, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok1}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_ok_live, 200);
+
+        let (c_doc, doc_body) = send_raw_http(
+            srv.port,
+            &format!(
+                "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok1}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.port, rpc_body.len(), rpc_body
+            ),
+        );
+        assert_eq!(c_doc, 200);
+        let doc_json: serde_json::Value = serde_json::from_str(&doc_body).unwrap();
+        assert_eq!(doc_json["account_uid"], 42);
+        assert_eq!(doc_json["site_origin"], "https://tapxflow.com");
+        assert_eq!(doc_json["protocol_version"], 1);
+
+        let sum_body = r#"{"method":"project.summary","params":{}}"#;
+        let (c_sum, sum_resp) = send_raw_http(
+            srv.port,
+            &format!(
+                "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok1}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.port, sum_body.len(), sum_body
+            ),
+        );
+        assert_eq!(c_sum, 200);
+        assert!(sum_resp.len() <= 2048);
+        assert!(!sum_resp.contains(&tok1));
+
+        let tok2 = srv.enable_bridge_for_test(Some(42), Some("https://tapxflow.com".into()));
+        assert_ne!(tok1, tok2);
+        let (c_old, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok1}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_old, 401);
+        let (c_new, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok2}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_new, 200);
+
+        srv.disable_bridge();
+        let (c_after_off, _) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok2}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_after_off, 403);
+        srv.stop();
+    }
+
+    #[test]
+    fn live_pointer_rpc_and_job_start_revision_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let (proj_path, proj) = make_test_project(dir.path());
+        let srv = start_local_server_ephemeral(Arc::new(|_, _| {})).unwrap();
+        srv.set_active_project(proj_path.clone(), proj);
+        let tok = srv.enable_bridge_for_test(Some(42), Some("https://tapxflow.com".into()));
+
+        let prog_body = r#"{"method":"live.progress","params":{"phase":"preparing","audit_status":"auditing","job_id":"j1","label":"分析中","stage":"analyze","progress_pct":35}}"#;
+        let (c_prog, _) = send_raw_http(
+            srv.port,
+            &format!(
+                "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.port, prog_body.len(), prog_body
+            ),
+        );
+        assert_eq!(c_prog, 200);
+
+        let pub_body = r#"{"method":"live.publish","params":{"version":{"version_id":"rev_1","label":"初剪版","revision":1,"kind":"draft_snapshot"},"phase":"review_ready","audit_status":"auditing"}}"#;
+        let (c_pub, _) = send_raw_http(
+            srv.port,
+            &format!(
+                "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.port, pub_body.len(), pub_body
+            ),
+        );
+        assert_eq!(c_pub, 200);
+
+        let (c_live, live_body) = send_raw_http(
+            srv.port,
+            &format!("GET /api/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n", srv.port),
+        );
+        assert_eq!(c_live, 200);
+        let live_json: serde_json::Value = serde_json::from_str(&live_body).unwrap();
+        assert_eq!(live_json["live_pointer"]["phase"], "review_ready");
+        assert_eq!(live_json["live_pointer"]["versions"].as_array().unwrap().len(), 1);
+        assert!(dir.path().join(".hm_cache").join("live_pointer.json").is_file());
+
+        let job_body = r#"{"method":"job.start","params":{"method":"render.mp4","params":{"expected_revision":999}}}"#;
+        let (c_job, job_resp) = send_raw_http(
+            srv.port,
+            &format!(
+                "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                srv.port, job_body.len(), job_body
+            ),
+        );
+        assert_eq!(c_job, 409);
+        let job_json: serde_json::Value = serde_json::from_str(&job_resp).unwrap();
+        assert_eq!(job_json["error"]["code"], "REVISION_CONFLICT");
 
         srv.stop();
     }

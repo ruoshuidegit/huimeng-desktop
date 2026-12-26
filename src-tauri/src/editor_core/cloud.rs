@@ -3935,6 +3935,7 @@ async fn cloud_pull_episodes_at(
                 episode_numbers: included_episodes.iter().map(|e| e.episode_number).collect(),
                 clip_scope: req.scope.as_str().to_string(),
                 pulled_at: now_iso(),
+                delivery_fingerprint: None,
             };
             let mut project =
                 init_project_from_cloud_clips(proj_name.clone(), clip_inputs, markers, binding)?;
@@ -4251,6 +4252,7 @@ async fn cloud_pull_episodes_at(
                     episode_numbers: vec![ep.episode_number],
                     clip_scope: req.scope.as_str().to_string(),
                     pulled_at: now_iso(),
+                    delivery_fingerprint: None,
                 };
                 let mut project =
                     init_project_from_cloud_clips(proj_name.clone(), clip_inputs, markers, binding)?;
@@ -5282,6 +5284,7 @@ mod tests {
             episode_numbers: vec![1],
             clip_scope: "prefer_selected".into(),
             pulled_at: now_iso(),
+            delivery_fingerprint: None,
         };
         let proj = init_project_from_cloud_clips("测试剧 · 第1集".into(), inputs, markers, binding).unwrap();
         let json_str = serde_json::to_string(&proj).unwrap();
@@ -5895,6 +5898,7 @@ mod tests {
             episode_numbers: vec![1],
             clip_scope: "selected".into(),
             pulled_at: now_iso(),
+            delivery_fingerprint: None,
         };
         let proj =
             init_project_from_cloud_clips("边界测试".into(), inputs, markers, binding).unwrap();
@@ -6720,6 +6724,7 @@ mod tests {
             episode_numbers: vec![1],
             clip_scope: "selected".into(),
             pulled_at: now_iso(),
+            delivery_fingerprint: None,
         };
         let mut proj = init_project_from_cloud_clips(
             "同步测试".into(),
@@ -7139,6 +7144,7 @@ mod tests {
             episode_numbers: vec![1],
             clip_scope: "selected".into(),
             pulled_at: now_iso(),
+            delivery_fingerprint: None,
         });
         let proj_path = tmp.path().join("project.hmproj.json");
         save_project_atomic(&proj_path, &proj).unwrap();

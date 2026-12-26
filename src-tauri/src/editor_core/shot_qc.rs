@@ -942,6 +942,7 @@ mod tests {
             status: DraftStatus::Applied,
             ops: vec![EditOp::SmartPolish { plan }],
             warnings: vec![],
+            resolves_note_ids: vec![],
             created_at: String::new(),
         });
         p.revision += 1;

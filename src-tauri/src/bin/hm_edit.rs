@@ -18,6 +18,7 @@ fn usage_text() -> &'static str {
   hm-edit project init --video <VIDEO_FILE>... [--project <HMPROJ>] [--name <TITLE>]
   hm-edit project open --project <HMPROJ>
   hm-edit project inspect [--project <HMPROJ>]
+  hm-edit project summary [--project <HMPROJ>]
   hm-edit project rename --project <HMPROJ> --name <NEW_TITLE>
   hm-edit project duplicate --project <HMPROJ> [--name <NEW_TITLE>]
   hm-edit project delete --project <HMPROJ> --confirm
@@ -47,6 +48,10 @@ fn usage_text() -> &'static str {
   hm-edit qc check --video <待检成片> (--project <HMPROJ> | --reference <同版参考片>) [--apply]
   hm-edit sync check --video <剪映成片> (--project <HMPROJ> | --reference <同版参考片>) [--apply]
   hm-edit render mp4 [--project <HMPROJ>] [--output <MP4_FILE>] [--target-lufs -16.0]
+  hm-edit render post-finish [--project <HMPROJ>] [--output <MP4_FILE>] [--target-lufs -16.0]
+  hm-edit review list [--project <HMPROJ>] [--status open|addressed|dismissed|all]
+  hm-edit review add [--project <HMPROJ>] --start-ms <MS> [--end-ms <MS>] [--target-type range|clip|subtitle|score_cue|marker] [--target-id <ID>] [--category pacing|cut|subtitle|audio|music|visual|other] --comment <TEXT>
+  hm-edit review resolve [--project <HMPROJ>] --note-id <ID> [--status addressed|dismissed|open]
   hm-edit export jianying [--project <HMPROJ>] [--write-local] [--out-dir <DIR>]
   hm-edit export stems [--project <HMPROJ>] [--format wav|mp3] [--output <ZIP_FILE>] [--target-lufs -16.0] [--no-duck] [--no-subtitles]
   hm-edit export clips-zip [--project <HMPROJ>] [--output <ZIP_FILE>] [--no-audio]
@@ -134,7 +139,8 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "mood" | "style" | "duration-s" | "prompt" | "job-id" | "format"
             | "tension" | "chunk-s" | "stems" | "max-credits" | "max-cues" | "batch-id" | "pack-code"
             | "reuse-mode" | "series-key" | "max-unique" | "drafts"
-            | "audio-finish-preset" | "dialogue-space-filter" | "ambient-bed-lpf-hz" => {
+            | "audio-finish-preset" | "dialogue-space-filter" | "ambient-bed-lpf-hz"
+            | "status" | "target-type" | "target-id" | "category" | "comment" | "note-id" => {
                 if i + 1 >= args.len() {
                     return Err(EditorError::invalid_input(format!("参数 --{key} 缺少取值")));
                 }
@@ -778,6 +784,62 @@ fn run() -> Result<Option<Value>, EditorError> {
             }
             dispatch_smart("audio.mix", &params, proj_ref)?
         }
+        ("project", "summary") => {
+            dispatch_smart("project.summary", &json!({ "engine": "hm_edit" }), proj_ref)?
+        }
+        ("review", "list") => {
+            let mut params = json!({});
+            if let Some(st) = parsed.flags.get("status") {
+                params["status"] = json!(st);
+            }
+            dispatch_smart("review.list", &params, proj_ref)?
+        }
+        ("review", "add") => {
+            let start_ms: u64 = parsed
+                .flags
+                .get("start-ms")
+                .ok_or_else(|| EditorError::invalid_input("缺少 --start-ms"))?
+                .parse()
+                .map_err(|_| EditorError::invalid_input("--start-ms 必须为非负整数"))?;
+            let end_ms: u64 = match parsed.flags.get("end-ms") {
+                Some(v) => v
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--end-ms 必须为非负整数"))?,
+                None => start_ms,
+            };
+            let comment = parsed
+                .flags
+                .get("comment")
+                .ok_or_else(|| EditorError::invalid_input("缺少 --comment"))?;
+            let mut params = json!({
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "comment": comment,
+                "author": parsed.flags.get("author").cloned().unwrap_or_else(|| "codex".to_string()),
+            });
+            for (flag, key) in [
+                ("target-type", "target_type"),
+                ("target-id", "target_id"),
+                ("category", "category"),
+            ] {
+                if let Some(v) = parsed.flags.get(flag) {
+                    params[key] = json!(v);
+                }
+            }
+            dispatch_smart("review.add", &params, proj_ref)?
+        }
+        ("review", "resolve") => {
+            let note_id = parsed
+                .flags
+                .get("note-id")
+                .or_else(|| parsed.positionals.first())
+                .ok_or_else(|| EditorError::invalid_input("缺少 --note-id"))?;
+            let mut params = json!({ "note_id": note_id });
+            if let Some(st) = parsed.flags.get("status") {
+                params["status"] = json!(st);
+            }
+            dispatch_smart("review.resolve", &params, proj_ref)?
+        }
         ("render", "mp4") => {
             let mut params = json!({});
             if let Some(out) = parsed.flags.get("output") {
@@ -790,6 +852,19 @@ fn run() -> Result<Option<Value>, EditorError> {
                 params["target_lufs"] = json!(lufs);
             }
             dispatch_smart("render.mp4", &params, proj_ref)?
+        }
+        ("render", "post-finish") => {
+            let mut params = json!({});
+            if let Some(out) = parsed.flags.get("output") {
+                params["output_path"] = json!(out);
+            }
+            if let Some(lufs_s) = parsed.flags.get("target-lufs") {
+                let lufs: f64 = lufs_s
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--target-lufs 必须为数值"))?;
+                params["target_lufs"] = json!(lufs);
+            }
+            dispatch_smart("render.post_finish", &params, proj_ref)?
         }
         ("export", "jianying") => {
             let write_local = !parsed.booleans.contains("no-write-local");

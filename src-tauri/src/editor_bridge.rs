@@ -88,6 +88,8 @@ pub struct EditorBootstrap {
     pub media_token: String,
     pub ipc_port: u16,
     pub agent_bridge_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_pointer: Option<crate::editor_core::live::LivePointer>,
     pub media_handles: HashMap<String, String>,
     pub doctor: DoctorReport,
     pub project_path: Option<String>,
@@ -182,6 +184,20 @@ fn require_editor_window(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+pub fn resolve_bridge_site_origin(auth: &cloud::CloudAuthStatus) -> Option<String> {
+    if auth.logged_in && !auth.base_url.trim().is_empty() {
+        return Some(auth.base_url.trim().trim_end_matches('/').to_string());
+    }
+    #[cfg(all(debug_assertions, not(feature = "commercial-gui")))]
+    {
+        let expected = crate::sso_bridge::expected_cloud_base_url();
+        if !expected.trim().is_empty() && expected != cloud::DEFAULT_CLOUD_BASE_URL {
+            return Some(expected.trim_end_matches('/').to_string());
+        }
+    }
+    None
+}
+
 pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorError> {
     let app_handle = app.clone();
     let server = start_local_server(Arc::new(move |proj_path, proj| {
@@ -198,6 +214,24 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
             let _ = window.emit("local-editor-updated", payload);
         }
     }))?;
+    server.set_async_handle(tauri::async_runtime::handle().inner().clone());
+    let live_app = app.clone();
+    server.set_live_change(Arc::new(move |pointer| {
+        if let Some(window) = live_app.get_webview_window(LOCAL_EDITOR_WINDOW) {
+            let _ = window.emit("local-editor-live-state", pointer);
+        }
+    }));
+    let wake_app = app.clone();
+    server.set_wake_editor(Arc::new(move || {
+        let _ = crate::show_local_editor(&wake_app);
+    }));
+    let auth = cloud::current_cloud_auth_status_local();
+    let site_origin = resolve_bridge_site_origin(&auth);
+    server.update_bridge_identity(auth.user.as_ref().map(|u| u.id), site_origin.clone());
+    let _ = crate::editor_core::server::write_local_engine_manifest(
+        server.is_bridge_enabled(),
+        site_origin.as_deref(),
+    );
     Ok(EditorBridgeState { server, preview_audio: Default::default(), export_watch: Default::default() })
 }
 
@@ -391,7 +425,11 @@ pub async fn editor_get_bootstrap(
             ensure_and_persist_previews(&server, p, project);
         }
         let commercial = cfg!(feature = "commercial-gui");
-        let doctor = build_doctor_report(if commercial { None } else { Some(server.port) });
+        let bridge_enabled = server.is_bridge_enabled();
+        let live_pointer = proj_path
+            .as_deref()
+            .and_then(crate::editor_core::live::read_live_pointer);
+        let doctor = build_doctor_report(if bridge_enabled { Some(server.port) } else { None });
         let agent_setup = if commercial {
             AgentSetupResult {
                 dry_run: true,
@@ -415,8 +453,9 @@ pub async fn editor_get_bootstrap(
             locale,
             media_base_url: format!("http://127.0.0.1:{}/media", server.port),
             media_token: server.media_token.clone(),
-            ipc_port: if commercial { 0 } else { server.port },
-            agent_bridge_enabled: !commercial,
+            ipc_port: if bridge_enabled { server.port } else { 0 },
+            agent_bridge_enabled: bridge_enabled,
+            live_pointer,
             media_handles,
             doctor,
             project_path: proj_path.map(|p| dunce::simplified(&p).display().to_string()),
@@ -2235,13 +2274,213 @@ pub fn editor_register_media_handle(
 }
 
 #[tauri::command]
+pub fn editor_bridge_status(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+) -> Result<Value, String> {
+    require_editor_window(&window)?;
+    let enabled = state.server.is_bridge_enabled();
+    let (_, account_uid, site_origin) = state.server.bridge_meta_snapshot();
+    Ok(json!({
+        "bridge_enabled": enabled,
+        "ipc_port": if enabled { state.server.port } else { 0 },
+        "commercial": cfg!(feature = "commercial-gui"),
+        "protocol_version": crate::editor_core::server::PROTOCOL_VERSION,
+        "account_uid": account_uid,
+        "site_origin": site_origin,
+        "capabilities": crate::editor_core::server::DESKTOP_CAPABILITIES,
+    }))
+}
+
+#[tauri::command]
+pub async fn editor_set_agent_bridge(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    enabled: bool,
+) -> Result<Value, String> {
+    require_editor_window(&window)?;
+    if !enabled {
+        state.server.disable_bridge();
+        return Ok(json!({
+            "bridge_enabled": false,
+            "ipc_port": 0,
+            "protocol_version": crate::editor_core::server::PROTOCOL_VERSION,
+        }));
+    }
+    let auth = cloud::current_cloud_auth_status_local();
+    let mut account_uid = auth.user.as_ref().map(|u| u.id);
+    let site_origin = resolve_bridge_site_origin(&auth);
+    if cfg!(feature = "commercial-gui") {
+        // 老 72h 租约可能尚未包含 local_agent_bridge，开启联动前主动强刷一次租约。
+        let snap = crate::editor_core::entitlement::current_entitlement_snapshot();
+        if !snap.active || !snap.features.iter().any(|f| f == "local_agent_bridge") {
+            let proxy = current_proxy_url(&app);
+            if let Ok(refreshed) = cloud::cloud_refresh_entitlement_lease(proxy).await {
+                let _ = refreshed;
+            }
+        }
+        crate::editor_core::entitlement::require_commercial_feature("local_agent_bridge")
+            .map_err(map_editor_err)?;
+        if let Ok(lease) = crate::editor_core::entitlement::load_verified_active_lease() {
+            account_uid = Some(lease.uid);
+        }
+    }
+    let info = state
+        .server
+        .enable_bridge(account_uid, site_origin)
+        .map_err(map_editor_err)?;
+    Ok(json!({
+        "bridge_enabled": true,
+        "ipc_port": info.port,
+        "protocol_version": info.protocol_version,
+        "session_id": info.session_id,
+    }))
+}
+
+#[tauri::command]
+pub fn editor_get_live_pointer(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+) -> Result<Option<crate::editor_core::live::LivePointer>, String> {
+    require_editor_window(&window)?;
+    let (proj_path, _) = state.server.snapshot();
+    Ok(proj_path
+        .as_deref()
+        .and_then(crate::editor_core::live::read_live_pointer))
+}
+
+#[tauri::command]
+pub fn editor_clear_stale_job(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+) -> Result<Option<crate::editor_core::live::LivePointer>, String> {
+    require_editor_window(&window)?;
+    let (proj_path, _) = state.server.snapshot();
+    let Some(p) = proj_path else {
+        return Ok(None);
+    };
+    let cleared = crate::editor_core::live::clear_stale_job(&p).map_err(map_editor_err)?;
+    if let Some(ref ptr) = cleared {
+        state.server.emit_live_pointer(ptr);
+    }
+    Ok(cleared)
+}
+
+#[tauri::command]
+pub async fn editor_review_list(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    status: Option<String>,
+) -> Result<EditorActionResult, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        let params = match status {
+            Some(st) => json!({ "status": st }),
+            None => json!({}),
+        };
+        run_active_rpc(&server, "review.list", params, false)
+    })
+    .await
+    .map_err(|e| format!("读取审片批注失败: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn editor_review_add(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    start_ms: u64,
+    end_ms: u64,
+    target_type: Option<String>,
+    target_id: Option<String>,
+    category: Option<String>,
+    comment: String,
+    author: Option<String>,
+) -> Result<EditorActionResult, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_active_rpc(
+            &server,
+            "review.add",
+            json!({
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "target_type": target_type.unwrap_or_else(|| "range".into()),
+                "target_id": target_id,
+                "category": category.unwrap_or_else(|| "other".into()),
+                "comment": comment,
+                "author": author.unwrap_or_else(|| "human".into()),
+            }),
+            true,
+        )
+    })
+    .await
+    .map_err(|e| format!("新增审片批注失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_review_update(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    note_id: String,
+    comment: Option<String>,
+    category: Option<String>,
+    status: Option<String>,
+) -> Result<EditorActionResult, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_active_rpc(
+            &server,
+            "review.update",
+            json!({
+                "note_id": note_id,
+                "comment": comment,
+                "category": category,
+                "status": status,
+            }),
+            true,
+        )
+    })
+    .await
+    .map_err(|e| format!("更新审片批注失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_review_resolve(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    note_id: String,
+    status: Option<String>,
+) -> Result<EditorActionResult, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_active_rpc(
+            &server,
+            "review.resolve",
+            json!({
+                "note_id": note_id,
+                "status": status.unwrap_or_else(|| "addressed".into()),
+            }),
+            true,
+        )
+    })
+    .await
+    .map_err(|e| format!("更新批注状态失败: {e}"))?
+}
+
+#[tauri::command]
 pub async fn editor_install_agent_skill(
     window: WebviewWindow,
     target: String,
 ) -> Result<AgentSetupResult, String> {
     require_editor_window(&window)?;
     if cfg!(feature = "commercial-gui") {
-        return Err("当前商业桌面版未启用外部 Agent 联机功能".to_string());
+        return Err("商业版已统一使用 huimeng-cli Skill，不再写入独立 hm-edit Skill；请在上方开启「允许本机 Agent / CLI 联动」后直接使用 huimeng edit".to_string());
     }
     tauri::async_runtime::spawn_blocking(move || {
         setup_agents(&[target], true, None).map_err(map_editor_err)
@@ -2332,8 +2571,10 @@ pub async fn editor_cloud_login_email_code(
 pub async fn editor_cloud_logout(
     app: AppHandle,
     window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
 ) -> Result<CloudAuthStatus, String> {
     require_editor_window(&window)?;
+    state.server.disable_bridge();
     let (status, prev_uid, prev_base) = cloud::cloud_logout_with_prev().map_err(map_editor_err)?;
     let handle = app.clone();
     let notify_status = status.clone();

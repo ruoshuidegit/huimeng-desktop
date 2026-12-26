@@ -67,6 +67,7 @@ const ENTITLEMENT_FEATURE_LABELS: Record<string, string> = {
   export_jianying: "剪映草稿导出",
   style_pack_pro: "高级样式包",
   ai_cloud_polish: "云端 AI 精剪与定调",
+  local_agent_bridge: "本机 Agent / CLI 联动",
   cli_mcp_access: "CLI / MCP 自动化",
 };
 

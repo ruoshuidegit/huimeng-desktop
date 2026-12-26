@@ -26,6 +26,7 @@ pub mod entitlement;
 pub mod ffmpeg;
 pub mod graphics;
 pub mod jianying;
+pub mod live;
 pub mod mcp;
 pub mod model;
 pub mod music_align;

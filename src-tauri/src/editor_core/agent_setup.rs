@@ -70,6 +70,12 @@ description: 操作慧梦本地自动剪辑引擎（hm-edit CLI 与 MCP），对
    - 导出多轨分轨 ZIP：`hm_export_stems`（CLI：`hm-edit export stems --format wav`，打包 `A1/A2/A3/Mix/SRT/SHA256` 清单）；
    - 导出分镜子视频 ZIP：`hm_export_clips_zip`（CLI：`hm-edit export clips-zip`，按 V1 切片输出规范化 MP4 + 清单）；
    - 交接给剪映精修：`hm_export_jianying`（默认直写本机剪映草稿目录，绝不覆盖旧工程）。
+   - 30fps 切点隔离精修（CLI）：`hm-edit render post-finish`。
+
+## 速报与审片批注闭环
+
+- **紧凑速报（≤ 2 KB JSON）**：`hm_project_summary`（CLI：`hm-edit project summary`），适合子 Agent 汇报状态与输出路径。
+- **结构化审片批注**：`hm_review_list`、`hm_review_add`、`hm_review_resolve`（CLI：`hm-edit review list|add|resolve`）；提交返修草案时传 `resolves_note_ids` 可在应用时自动核销，撤销时精准回滚且不丢失后续新批注。
 
 ## 导演级声学与配乐提示词铁律
 

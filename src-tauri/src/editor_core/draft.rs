@@ -68,6 +68,18 @@ pub fn propose_draft(
     summary: &str,
     ops: Vec<EditOp>,
 ) -> Result<EditDraft, EditorError> {
+    propose_draft_with_notes(project, expected_revision, source, author, summary, ops, Vec::new())
+}
+
+pub fn propose_draft_with_notes(
+    project: &mut ProjectFile,
+    expected_revision: u64,
+    source: &str,
+    author: &str,
+    summary: &str,
+    ops: Vec<EditOp>,
+    resolves_note_ids: Vec<String>,
+) -> Result<EditDraft, EditorError> {
     if expected_revision != project.revision {
         return Err(EditorError::revision_conflict(
             expected_revision,
@@ -86,6 +98,11 @@ pub fn propose_draft(
         &project.project_id,
         &format!("draft:{}:{}:{}", project.revision, author, now_iso()),
     );
+    let clean_notes: Vec<String> = resolves_note_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let draft = EditDraft {
         draft_id,
         base_revision: project.revision,
@@ -95,6 +112,7 @@ pub fn propose_draft(
         status: DraftStatus::Pending,
         ops,
         warnings,
+        resolves_note_ids: clean_notes,
         created_at: now_iso(),
     };
     project.pending_drafts.push(draft.clone());
@@ -133,8 +151,9 @@ pub fn apply_draft(
 
     let mut candidate = project.clone();
     push_snapshot(&mut candidate, &draft.summary);
-    if matches!(draft.ops.as_slice(), [EditOp::SmartPolish { .. }]) {
-        if let Some(snapshot) = candidate.undo_stack.last_mut() {
+    if let Some(snapshot) = candidate.undo_stack.last_mut() {
+        snapshot.applied_draft_id = Some(draft.draft_id.clone());
+        if matches!(draft.ops.as_slice(), [EditOp::SmartPolish { .. }]) {
             snapshot.polish_draft_id = Some(draft.draft_id.clone());
         }
     }
@@ -143,6 +162,23 @@ pub fn apply_draft(
         // 重新打开草案时，原媒体与已渲染的曲线缓存都必须仍然有效。
         super::smart_polish::verify_media(project)?;
         super::smart_polish::verify_media(&candidate)?;
+    }
+    // 仅翻转本草案显式解决的 open 批注，不快照 review_notes 本体，防止撤销剪辑抹掉用户新批注。
+    let mut addressed_ids: Vec<String> = Vec::new();
+    if !draft.resolves_note_ids.is_empty() {
+        let now = now_iso();
+        let target_set: HashSet<&str> = draft.resolves_note_ids.iter().map(String::as_str).collect();
+        for note in candidate.review_notes.iter_mut() {
+            if target_set.contains(note.note_id.as_str()) && note.status == "open" {
+                note.status = "addressed".to_string();
+                note.resolved_by_draft_id = Some(draft.draft_id.clone());
+                note.updated_at = now.clone();
+                addressed_ids.push(note.note_id.clone());
+            }
+        }
+    }
+    if let Some(snapshot) = candidate.undo_stack.last_mut() {
+        snapshot.addressed_note_ids = addressed_ids;
     }
     candidate.revision = candidate.revision.saturating_add(1);
     candidate.pending_drafts[idx].status = DraftStatus::Applied;
@@ -175,10 +211,24 @@ pub fn undo_last(project: &mut ProjectFile) -> Result<u64, EditorError> {
         .ok_or_else(|| EditorError::invalid_input("当前没有可撤销的历史记录"))?;
     let mut redo_snap = crate::editor_core::model::capture_project_snapshot(project, snap.label.clone());
     redo_snap.polish_draft_id = snap.polish_draft_id.clone();
+    redo_snap.applied_draft_id = snap.applied_draft_id.clone();
+    redo_snap.addressed_note_ids = snap.addressed_note_ids.clone();
     project.redo_stack.push(redo_snap);
     if project.redo_stack.len() > crate::editor_core::model::MAX_UNDO_STACK {
         let excess = project.redo_stack.len() - crate::editor_core::model::MAX_UNDO_STACK;
         project.redo_stack.drain(0..excess);
+    }
+    // 精准将本次草案核销的批注回滚为 open，保留撤销前/后新增的其他批注。
+    if !snap.addressed_note_ids.is_empty() {
+        let now = now_iso();
+        let ids: HashSet<&str> = snap.addressed_note_ids.iter().map(String::as_str).collect();
+        for note in project.review_notes.iter_mut() {
+            if ids.contains(note.note_id.as_str()) && note.status == "addressed" {
+                note.status = "open".to_string();
+                note.resolved_by_draft_id = None;
+                note.updated_at = now.clone();
+            }
+        }
     }
     restore_snapshot(project, snap);
     project.touch();
@@ -192,12 +242,36 @@ pub fn redo_last(project: &mut ProjectFile) -> Result<u64, EditorError> {
         .ok_or_else(|| EditorError::invalid_input("当前没有可重做的历史记录"))?;
     let mut undo_snap = crate::editor_core::model::capture_project_snapshot(project, snap.label.clone());
     undo_snap.polish_draft_id = snap.polish_draft_id.clone();
+    undo_snap.applied_draft_id = snap.applied_draft_id.clone();
+    undo_snap.addressed_note_ids = snap.addressed_note_ids.clone();
     project.undo_stack.push(undo_snap);
     if project.undo_stack.len() > crate::editor_core::model::MAX_UNDO_STACK {
         let excess = project.undo_stack.len() - crate::editor_core::model::MAX_UNDO_STACK;
         project.undo_stack.drain(0..excess);
     }
+    if !snap.addressed_note_ids.is_empty() {
+        let now = now_iso();
+        let draft_id = snap.applied_draft_id.clone();
+        let ids: HashSet<&str> = snap.addressed_note_ids.iter().map(String::as_str).collect();
+        for note in project.review_notes.iter_mut() {
+            if ids.contains(note.note_id.as_str()) && note.status == "open" {
+                note.status = "addressed".to_string();
+                note.resolved_by_draft_id = draft_id.clone();
+                note.updated_at = now.clone();
+            }
+        }
+    }
+    let applied_draft_id = snap.applied_draft_id.clone();
     restore_snapshot(project, snap);
+    if let Some(id) = applied_draft_id {
+        if let Some(draft) = project
+            .pending_drafts
+            .iter_mut()
+            .find(|d| d.draft_id == id && d.status == DraftStatus::Pending)
+        {
+            draft.status = DraftStatus::Applied;
+        }
+    }
     project.touch();
     Ok(project.revision)
 }
@@ -1981,5 +2055,79 @@ mod tests {
         let right_e = proj.tracks[0].clips[right_pos].end_ms();
         apply_delete_range(&mut proj, right_s, right_e).unwrap();
         assert!(proj.time_jumps.len() <= 1);
+    }
+
+    #[test]
+    fn review_notes_lifecycle_survives_apply_undo_and_redo() {
+        use crate::editor_core::model::ReviewNote;
+
+        let mut proj = sample_project();
+        let base_rev = proj.revision;
+        proj.review_notes.push(ReviewNote {
+            note_id: "n1".into(),
+            created_revision: base_rev,
+            target_type: "range".into(),
+            target_id: None,
+            start_ms: 0,
+            end_ms: 1000,
+            category: "pacing".into(),
+            comment: "开头稍慢".into(),
+            status: "open".into(),
+            author: "human".into(),
+            resolved_by_draft_id: None,
+            created_at: "2026-12-26T00:00:00Z".into(),
+            updated_at: "2026-12-26T00:00:00Z".into(),
+        });
+
+        let draft = propose_draft_with_notes(
+            &mut proj,
+            base_rev,
+            "codex",
+            "codex",
+            "调整响度并处理批注",
+            vec![EditOp::SetTargetLufs { target_lufs: -16.0 }],
+            vec!["n1".into()],
+        )
+        .unwrap();
+        let draft_id = draft.draft_id.clone();
+
+        apply_draft(&mut proj, &draft_id, Some(base_rev)).unwrap();
+        let n1 = proj.review_notes.iter().find(|n| n.note_id == "n1").unwrap();
+        assert_eq!(n1.status, "addressed");
+        assert_eq!(n1.resolved_by_draft_id.as_deref(), Some(draft_id.as_str()));
+
+        // 应用后再新增一条批注，撤销和重做都不应丢失这条新批注。
+        proj.review_notes.push(ReviewNote {
+            note_id: "n2".into(),
+            created_revision: proj.revision,
+            target_type: "range".into(),
+            target_id: None,
+            start_ms: 2000,
+            end_ms: 3000,
+            category: "cut".into(),
+            comment: "后续新增意见".into(),
+            status: "open".into(),
+            author: "human".into(),
+            resolved_by_draft_id: None,
+            created_at: "2026-12-26T00:01:00Z".into(),
+            updated_at: "2026-12-26T00:01:00Z".into(),
+        });
+
+        undo_last(&mut proj).unwrap();
+        assert_eq!(proj.review_notes.len(), 2);
+        let n1_after_undo = proj.review_notes.iter().find(|n| n.note_id == "n1").unwrap();
+        assert_eq!(n1_after_undo.status, "open");
+        assert!(n1_after_undo.resolved_by_draft_id.is_none());
+        let n2_after_undo = proj.review_notes.iter().find(|n| n.note_id == "n2").unwrap();
+        assert_eq!(n2_after_undo.status, "open");
+        assert_eq!(n2_after_undo.comment, "后续新增意见");
+
+        redo_last(&mut proj).unwrap();
+        assert_eq!(proj.review_notes.len(), 2);
+        let n1_after_redo = proj.review_notes.iter().find(|n| n.note_id == "n1").unwrap();
+        assert_eq!(n1_after_redo.status, "addressed");
+        assert_eq!(n1_after_redo.resolved_by_draft_id.as_deref(), Some(draft_id.as_str()));
+        let n2_after_redo = proj.review_notes.iter().find(|n| n.note_id == "n2").unwrap();
+        assert_eq!(n2_after_redo.comment, "后续新增意见");
     }
 }

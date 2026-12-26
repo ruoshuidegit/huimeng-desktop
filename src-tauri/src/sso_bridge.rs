@@ -185,6 +185,14 @@ pub fn decide_reconcile_action(
 }
 
 pub fn emit_cloud_auth_changed(app: &AppHandle, status: &CloudAuthStatus) {
+    if status.logged_in {
+        if let Some(bridge) = app.try_state::<crate::editor_bridge::EditorBridgeState>() {
+            let origin = crate::editor_bridge::resolve_bridge_site_origin(status);
+            bridge
+                .server
+                .update_bridge_identity(status.user.as_ref().map(|u| u.id), origin);
+        }
+    }
     let _ = app.emit_to(crate::LOCAL_EDITOR_WINDOW, "cloud-auth-changed", status);
 }
 
@@ -457,6 +465,9 @@ pub async fn reconcile_now(app: AppHandle) {
     match action {
         ReconcileAction::None => {}
         ReconcileAction::LogoutDesktop { .. } => {
+            if let Some(bridge) = app.try_state::<crate::editor_bridge::EditorBridgeState>() {
+                bridge.server.disable_bridge();
+            }
             if let Ok(status) = cloud::cloud_logout_local_only() {
                 emit_cloud_auth_changed(&app, &status);
             }

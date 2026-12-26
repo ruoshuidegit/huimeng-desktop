@@ -260,6 +260,8 @@ pub struct CloudBinding {
     pub episode_numbers: Vec<i64>,
     pub clip_scope: String,
     pub pulled_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1100,6 +1102,8 @@ pub fn capture_project_snapshot(project: &ProjectFile, label: impl Into<String>)
         introduced_characters: project.introduced_characters.clone(),
         markers: project.markers.clone(),
         target_lufs: project.target_lufs,
+        applied_draft_id: None,
+        addressed_note_ids: Vec::new(),
         created_at: now_iso(),
     }
 }
@@ -1132,7 +1136,66 @@ pub struct EditDraft {
     pub status: DraftStatus,
     pub ops: Vec<EditOp>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolves_note_ids: Vec<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewNote {
+    pub note_id: String,
+    pub created_revision: u64,
+    pub target_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub category: String,
+    pub comment: String,
+    pub status: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by_draft_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub const REVIEW_TARGET_TYPES: &[&str] = &["range", "clip", "subtitle", "score_cue", "marker"];
+pub const REVIEW_CATEGORIES: &[&str] = &["pacing", "cut", "subtitle", "audio", "music", "visual", "other"];
+pub const REVIEW_STATUSES: &[&str] = &["open", "addressed", "dismissed"];
+pub const MAX_REVIEW_COMMENT_CHARS: usize = 500;
+pub const MAX_REVIEW_NOTES: usize = 500;
+
+pub fn validate_review_note_input(
+    target_type: &str,
+    start_ms: u64,
+    end_ms: u64,
+    category: &str,
+    comment: &str,
+    status: &str,
+) -> Result<String, EditorError> {
+    if !REVIEW_TARGET_TYPES.contains(&target_type) {
+        return Err(EditorError::invalid_input(format!("不支持的批注目标类型: {target_type}")));
+    }
+    if end_ms < start_ms {
+        return Err(EditorError::invalid_input("批注结束时间不能早于开始时间"));
+    }
+    if !REVIEW_CATEGORIES.contains(&category) {
+        return Err(EditorError::invalid_input(format!("不支持的批注分类: {category}")));
+    }
+    if !REVIEW_STATUSES.contains(&status) {
+        return Err(EditorError::invalid_input(format!("不支持的批注状态: {status}")));
+    }
+    let clean = comment.trim();
+    if clean.is_empty() {
+        return Err(EditorError::invalid_input("批注内容不能为空"));
+    }
+    if clean.chars().count() > MAX_REVIEW_COMMENT_CHARS {
+        return Err(EditorError::invalid_input(format!(
+            "批注内容不能超过 {MAX_REVIEW_COMMENT_CHARS} 字"
+        )));
+    }
+    Ok(clean.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1187,6 +1250,10 @@ pub struct ProjectSnapshot {
     #[serde(default)]
     pub markers: Vec<TimelineMarker>,
     pub target_lufs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_draft_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addressed_note_ids: Vec<String>,
     pub created_at: String,
 }
 
@@ -1317,6 +1384,8 @@ pub struct ProjectFile {
     pub last_clips_zip_export: Option<ClipsZipExportReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_binding: Option<CloudBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_notes: Vec<ReviewNote>,
     pub updated_at: String,
 }
 
@@ -1679,6 +1748,7 @@ pub fn init_project_from_media_list(
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: None,
+        review_notes: Vec::new(),
         updated_at: now_iso(),
     })
 }
@@ -1795,6 +1865,7 @@ pub fn init_project_from_cloud_clips(
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: Some(binding),
+        review_notes: Vec::new(),
         updated_at: now_iso(),
     })
 }

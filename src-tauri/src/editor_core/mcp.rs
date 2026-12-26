@@ -454,6 +454,63 @@ pub fn mcp_tools_spec() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "hm_project_summary",
+            "description": "返回不超过 2KB 的当前工程紧凑结构化速报（含阶段、时长、轨道/批注/质检计数与输出路径）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_review_list",
+            "description": "读取工程中的审片批注列表，可按状态过滤（open/addressed/dismissed/all）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "status": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_review_add",
+            "description": "在当前工程时间轴或指定片段上创建一条结构化审片批注。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["start_ms", "comment"],
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "start_ms": { "type": "integer" },
+                    "end_ms": { "type": "integer" },
+                    "target_type": { "type": "string" },
+                    "target_id": { "type": "string" },
+                    "category": { "type": "string" },
+                    "comment": { "type": "string" },
+                    "author": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_review_resolve",
+            "description": "更新指定审片批注状态为 addressed、dismissed 或重新打开 open。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["note_id"],
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "note_id": { "type": "string" },
+                    "status": { "type": "string" },
+                    "resolved_by_draft_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
         }
     ])
     .as_array()
@@ -495,6 +552,10 @@ fn tool_to_rpc_method(name: &str) -> Option<&'static str> {
         "hm_score_separate" => Some("score.separate"),
         "hm_export_stems" => Some("export.stems"),
         "hm_export_clips_zip" => Some("export.clips_zip"),
+        "hm_project_summary" => Some("project.summary"),
+        "hm_review_list" => Some("review.list"),
+        "hm_review_add" => Some("review.add"),
+        "hm_review_resolve" => Some("review.resolve"),
         _ => None,
     }
 }
@@ -656,11 +717,15 @@ mod tests {
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hm-edit");
         assert_eq!(lines[1]["id"], 2);
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 34);
         assert!(!tools.iter().any(|t| t["name"] == "hm_dub_generate"));
         assert!(tools.iter().any(|t| t["name"] == "hm_score_submit"));
         assert!(tools.iter().any(|t| t["name"] == "hm_subtitle_import"));
         assert!(tools.iter().any(|t| t["name"] == "hm_subtitle_auto"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_project_summary"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_review_list"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_review_add"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_review_resolve"));
         assert_eq!(lines[2]["id"], 3);
         assert!(lines[2]["result"]["structuredContent"].is_object());
     }
