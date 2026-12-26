@@ -32,3 +32,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## FFmpeg & FFprobe (9.1)
+
+- **Components**: Static `ffmpeg` and `ffprobe` executables (9.1, GPL-enabled build with `libx264`, `aac`, `libmp3lame`, `libopus`, etc.)
+- **Invocation**: Distributed as separate executables inside the application bundle (`bin/ffmpeg`, `bin/ffprobe` on macOS; `bin/ffmpeg.exe`, `bin/ffprobe.exe` on Windows) and invoked exclusively as standalone subprocesses (not linked into the Rust binary).
+- **License**: GNU General Public License v3.0 (GPLv3) — https://www.gnu.org/licenses/gpl-3.0.html
+- **Upstream Build Sources**:
+  - Windows x64: `FFmpeg-Builds` (`ffmpeg-n9.1-latest-win64-gpl-9.1.zip`) — https://github.com/FFmpeg-Builds/FFmpeg-Builds
+  - macOS ARM64 / x86_64: Martin Riedl FFmpeg Build Server (9.1 static builds) — https://ffmpeg.martin-riedl.de/
+- **Corresponding Source Code**: Official FFmpeg source archives are available at https://ffmpeg.org/download.html

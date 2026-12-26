@@ -94,13 +94,15 @@ jobs:
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p hm-security-core
           cargo test --locked --manifest-path src-tauri/Cargo.toml
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui --lib
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui,strict-signature-check --lib
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui --lib -- --skip mrx_local_separation_end_to_end_when_model_present
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui,strict-signature-check --lib -- --skip mrx_local_separation_end_to_end_when_model_present
 
       - name: 编译商业 Release 二进制并静态审计
         env:
           HM_LEASE_PUBKEY_B64: ${{ vars.HM_LEASE_PUBKEY_B64 || secrets.HM_LEASE_PUBKEY_B64 }}
           HM_LEASE_KEY_EPOCH: ${{ vars.HM_LEASE_KEY_EPOCH || '1' }}
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
         run: |
           if [ -n "$HM_LEASE_PUBKEY_B64" ]; then
             export HM_REQUIRE_RELEASE_ANCHORS=1

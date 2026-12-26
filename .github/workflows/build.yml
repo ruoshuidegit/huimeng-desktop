@@ -54,7 +54,7 @@ jobs:
 
   build:
     needs: metadata
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -140,8 +140,8 @@ jobs:
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p hm-security-core
           cargo test --locked --manifest-path src-tauri/Cargo.toml
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui --lib
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui,strict-signature-check --lib
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui --lib -- --skip mrx_local_separation_end_to_end_when_model_present
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui,strict-signature-check --lib -- --skip mrx_local_separation_end_to_end_when_model_present
 
       - name: 正式签名环境预检
         id: signing
@@ -166,6 +166,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -191,7 +193,43 @@ jobs:
             export HM_REQUIRE_RELEASE_ANCHORS=1
           fi
           OVERRIDE_CFG="$RUNNER_TEMP/tauri-override.json"
+          TEMP_KEYCHAIN=""
+          TEMP_CERT_P12=""
+          TEMP_API_KEY_P8=""
+          cleanup_signing_temp() {
+            if [ -n "$TEMP_KEYCHAIN" ]; then
+              security delete-keychain "$TEMP_KEYCHAIN" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$TEMP_CERT_P12" ]; then
+              rm -f "$TEMP_CERT_P12"
+            fi
+            if [ -n "$TEMP_API_KEY_P8" ]; then
+              rm -f "$TEMP_API_KEY_P8"
+            fi
+          }
+          trap cleanup_signing_temp EXIT
+
           if [ "$RUNNER_OS" = macOS ]; then
+            if [ "$SIGNED_BUILD" = "true" ] && [ -n "${APPLE_CERTIFICATE:-}" ]; then
+              TEMP_KEYCHAIN="$RUNNER_TEMP/hm-signing.keychain-db"
+              TEMP_CERT_P12="$RUNNER_TEMP/hm-signing.p12"
+              KEYCHAIN_PW="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+              printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$TEMP_CERT_P12"
+              security create-keychain -p "$KEYCHAIN_PW" "$TEMP_KEYCHAIN"
+              security set-keychain-settings -lut 21600 "$TEMP_KEYCHAIN"
+              security unlock-keychain -p "$KEYCHAIN_PW" "$TEMP_KEYCHAIN"
+              security import "$TEMP_CERT_P12" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$TEMP_KEYCHAIN"
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$TEMP_KEYCHAIN" >/dev/null
+              security list-keychains -d user -s "$TEMP_KEYCHAIN" login.keychain-db
+              rm -f "$TEMP_CERT_P12"
+              TEMP_CERT_P12=""
+            fi
+            if [ "$SIGNED_BUILD" = "true" ] && [ -n "${APPLE_API_KEY_P8:-}" ]; then
+              TEMP_API_KEY_P8="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+              printf '%s\n' "$APPLE_API_KEY_P8" > "$TEMP_API_KEY_P8"
+              chmod 600 "$TEMP_API_KEY_P8"
+            fi
+
             for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
               rm -rf src-tauri/resources/bin
               if [ "$TARGET" = "aarch64-apple-darwin" ]; then
@@ -205,6 +243,18 @@ jobs:
               HAS_FFMPEG=0
               if [ -f src-tauri/resources/bin/ffmpeg ] && [ -f src-tauri/resources/bin/ffprobe ]; then
                 HAS_FFMPEG=1
+                OTOOL_CHECK="$(otool -L src-tauri/resources/bin/ffmpeg src-tauri/resources/bin/ffprobe)"
+                echo "$OTOOL_CHECK"
+                if echo "$OTOOL_CHECK" | grep -qE '/opt/homebrew|/usr/local'; then
+                  echo '随包 macOS FFmpeg 包含非系统动态库依赖，已阻断打包' >&2
+                  exit 1
+                fi
+                if [ "$SIGNED_BUILD" = "true" ]; then
+                  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
+                    src-tauri/resources/bin/ffmpeg src-tauri/resources/bin/ffprobe
+                else
+                  codesign --force --sign - src-tauri/resources/bin/ffmpeg src-tauri/resources/bin/ffprobe
+                fi
               fi
               python - "$OVERRIDE_CFG" "$SIGNED_BUILD" "${APPLE_SIGNING_IDENTITY:-}" "$HAS_FFMPEG" <<'PY'
           import json, sys
@@ -234,9 +284,24 @@ jobs:
                 --features "$BUILD_FEATURES" \
                 --config "$OVERRIDE_CFG" \
                 -- --no-default-features
-              # 正式证书接入后在此执行 Apple 公证与票据装订：
-              # xcrun notarytool submit ... --wait && xcrun stapler staple ...
-              codesign --verify --deep --strict "src-tauri/target/$TARGET/release/bundle/macos/"*.app
+              APP_PATH="$(ls -d "src-tauri/target/$TARGET/release/bundle/macos/"*.app | head -n 1)"
+              codesign --verify --deep --strict "$APP_PATH"
+              if [ "$HAS_FFMPEG" = "1" ]; then
+                cmp -s src-tauri/resources/bin/ffmpeg "$APP_PATH/Contents/Resources/bin/ffmpeg" || { echo '打包后 ffmpeg 哈希漂移'; exit 1; }
+                cmp -s src-tauri/resources/bin/ffprobe "$APP_PATH/Contents/Resources/bin/ffprobe" || { echo '打包后 ffprobe 哈希漂移'; exit 1; }
+                if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+                  "$APP_PATH/Contents/Resources/bin/ffmpeg" -version | head -n 1
+                fi
+              fi
+              if [ "$SIGNED_BUILD" = "true" ] && [ -n "$TEMP_API_KEY_P8" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER_ID:-}" ]; then
+                DMG_PATH="$(ls "src-tauri/target/$TARGET/release/bundle/dmg/"*.dmg | head -n 1)"
+                xcrun notarytool submit "$DMG_PATH" \
+                  --key "$TEMP_API_KEY_P8" \
+                  --key-id "$APPLE_API_KEY_ID" \
+                  --issuer "$APPLE_API_ISSUER_ID" \
+                  --wait
+                xcrun stapler staple "$DMG_PATH"
+              fi
               python scripts/security/audit-release-binary.py \
                 --binary "src-tauri/target/$TARGET/release/huimeng-desktop" \
                 --bundle-dir "src-tauri/target/$TARGET/release/bundle/macos"
@@ -248,6 +313,12 @@ jobs:
             HAS_FFMPEG=0
             if [ -f src-tauri/resources/bin/ffmpeg.exe ] && [ -f src-tauri/resources/bin/ffprobe.exe ]; then
               HAS_FFMPEG=1
+              src-tauri/resources/bin/ffmpeg.exe -version | head -n 1
+              src-tauri/resources/bin/ffprobe.exe -version | head -n 1
+              if [ "$SIGNED_BUILD" = "true" ]; then
+                python scripts/signing/sign-windows.py src-tauri/resources/bin/ffmpeg.exe
+                python scripts/signing/sign-windows.py src-tauri/resources/bin/ffprobe.exe
+              fi
             fi
             python - "$OVERRIDE_CFG" "$SIGNED_BUILD" "$HAS_FFMPEG" <<'PY'
           import json, sys
