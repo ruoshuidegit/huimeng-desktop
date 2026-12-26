@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Unit tests for cross-platform model, FFmpeg, and Windows signing helpers."""
+"""Unit tests for cross-platform model and FFmpeg helpers."""
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import importlib.util
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 import sys
 import tempfile
@@ -170,71 +168,6 @@ class BuildHelpersTest(unittest.TestCase):
             self.assertEqual(res_bad.returncode, 1)
             self.assertIn("SHA-256 mismatch", res_bad.stderr)
             self.assertFalse((bad_dest / "ffmpeg.exe").exists())
-
-    def test_sign_windows_mock_signtool_fallback_and_cleanup(self) -> None:
-        if os.name == "nt":
-            self.skipTest("POSIX mock signtool script test")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            target = root / "huimeng-desktop.exe"
-            target.write_bytes(b"MZ-binary")
-            log_file = root / "signtool.log"
-            mock_tool = root / "mock_signtool.py"
-            mock_tool.write_text(
-                f"""#!/usr/bin/env python3
-import os, sys
-from pathlib import Path
-args = sys.argv[1:]
-with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
-    fh.write(" ".join(args) + "\\n")
-if args[0] == "sign":
-    pfx = args[args.index("/f") + 1]
-    assert Path(pfx).is_file(), "pfx missing during sign"
-    ts = args[args.index("/tr") + 1]
-    if "first.invalid" in ts:
-        print("ts down pw=" + args[args.index("/p") + 1], file=sys.stderr)
-        sys.exit(2)
-    sys.exit(0)
-if args[0] == "verify":
-    assert args[1] == "/pa"
-    sys.exit(0)
-sys.exit(1)
-""",
-                encoding="utf-8",
-            )
-            mock_tool.chmod(mock_tool.stat().st_mode | stat.S_IXUSR)
-
-            secret_pw = "SuperSecretCertPassword_99!"
-            env = {
-                **os.environ,
-                "HM_WINDOWS_SIGNTOOL": str(mock_tool),
-                "WINDOWS_CERT_PFX": base64.b64encode(b"FAKE-PFX-BYTES").decode("ascii"),
-                "WINDOWS_CERT_PASSWORD": secret_pw,
-                "HM_WINDOWS_TIMESTAMP_URLS": "https://first.invalid/ts,https://second.valid/ts",
-            }
-            res = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "signing" / "sign-windows.py"), str(target)],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertNotIn(secret_pw, res.stdout)
-            self.assertNotIn(secret_pw, res.stderr)
-            self.assertIn("***", res.stderr)
-            self.assertIn("verified Authenticode signature", res.stdout)
-
-            calls = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(calls), 3)
-            self.assertIn("https://first.invalid/ts", calls[0])
-            self.assertIn("https://second.valid/ts", calls[1])
-            self.assertTrue(calls[2].startswith("verify /pa "))
-
-            # Temp PFX must have been removed
-            m = re.search(r"/f (\S+)", calls[0])
-            assert m is not None
-            self.assertFalse(Path(m.group(1)).exists(), "temporary PFX file was not cleaned up")
 
 
 if __name__ == "__main__":

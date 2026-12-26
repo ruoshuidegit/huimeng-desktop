@@ -791,9 +791,6 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            if let Err(err) = security::verify_runtime_signature_startup() {
-                eprintln!("[security] {err}");
-            }
             #[cfg(all(not(debug_assertions), feature = "commercial-gui"))]
             {
                 let bg_app = app.handle().clone();

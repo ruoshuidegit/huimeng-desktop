@@ -95,7 +95,6 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p hm-security-core
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui --lib -- --skip mrx_local_separation_end_to_end_when_model_present
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui,strict-signature-check --lib -- --skip mrx_local_separation_end_to_end_when_model_present
 
       - name: 编译商业 Release 二进制并静态审计
         env:

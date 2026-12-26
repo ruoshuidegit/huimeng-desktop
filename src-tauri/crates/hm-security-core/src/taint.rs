@@ -9,11 +9,10 @@ use sha2::{Digest, Sha256};
 pub const TAINT_DEBUGGER: u32 = 1 << 0;
 pub const TAINT_DYLIB_INJECTION: u32 = 1 << 1;
 pub const TAINT_ENV_INJECTION: u32 = 1 << 2;
-pub const TAINT_SIGNATURE_INVALID: u32 = 1 << 3;
 pub const TAINT_INLINE_HOOK: u32 = 1 << 4;
 pub const TAINT_STATE_MISMATCH: u32 = 1 << 5;
 
-const IMMEDIATE_BITS: u32 = TAINT_SIGNATURE_INVALID | TAINT_STATE_MISMATCH;
+const IMMEDIATE_BITS: u32 = TAINT_STATE_MISMATCH;
 
 const SALT_A: u32 = 0xA5C3_19E7;
 const SALT_B: u32 = 0x5A3C_E618;
@@ -59,7 +58,6 @@ fn event_code_for_bit(bit: u32) -> Option<&'static str> {
         TAINT_DEBUGGER => Some("proc_dbg"),
         TAINT_DYLIB_INJECTION => Some("dyld_inj"),
         TAINT_ENV_INJECTION => Some("env_dbg"),
-        TAINT_SIGNATURE_INVALID => Some("sig_chk"),
         TAINT_INLINE_HOOK => Some("hook_chk"),
         TAINT_STATE_MISMATCH => Some("state_chk"),
         _ => None,
@@ -71,7 +69,6 @@ fn enqueue_events(bits: u32) {
         TAINT_DEBUGGER,
         TAINT_DYLIB_INJECTION,
         TAINT_ENV_INJECTION,
-        TAINT_SIGNATURE_INVALID,
         TAINT_INLINE_HOOK,
         TAINT_STATE_MISMATCH,
     ];

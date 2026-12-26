@@ -7,7 +7,6 @@ description = "Isolated security verification, obfuscation, taint state, and lea
 [features]
 default = []
 commercial-gui = []
-strict-signature-check = []
 
 [build-dependencies]
 ring = "0.17"

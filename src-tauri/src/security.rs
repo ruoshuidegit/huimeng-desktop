@@ -1,6 +1,6 @@
-//! 进程启动硬化、WebView/DLL 环境清洗、运行时代码签名校验与周期反调试巡检。
+//! 进程启动硬化、WebView/DLL 环境清洗与周期反调试巡检。
 
-use hm_security_core::{antidebug, signature, taint};
+use hm_security_core::{antidebug, taint};
 
 #[cfg(target_os = "windows")]
 const DANGEROUS_ENV_VARS: &[&str] = &[
@@ -22,10 +22,6 @@ const DANGEROUS_ENV_VARS: &[&str] = &["LD_PRELOAD", "LD_LIBRARY_PATH"];
 
 pub const fn is_commercial_gui() -> bool {
     cfg!(feature = "commercial-gui")
-}
-
-pub const fn strict_signature_check_enabled() -> bool {
-    cfg!(feature = "strict-signature-check")
 }
 
 pub fn scrub_env_vars(keys: &[&str]) -> usize {
@@ -67,24 +63,6 @@ pub fn harden_process_startup() {
     }
 }
 
-/// 运行时代码签名自校验入口。
-/// 正式商业发布包开启 `strict-signature-check` 时调用 macOS `SecCodeCheckValidity` /
-/// Windows `WinVerifyTrust`；失败不弹窗不秒退，仅静默置位污点交由状态机延迟反制与遥测。
-pub fn verify_runtime_signature_startup() -> Result<(), String> {
-    #[cfg(feature = "strict-signature-check")]
-    {
-        if signature::verify_self_signature().is_err() {
-            taint::record_taint(taint::TAINT_SIGNATURE_INVALID);
-        }
-        Ok(())
-    }
-    #[cfg(not(feature = "strict-signature-check"))]
-    {
-        let _ = signature::embedded_apple_team_id();
-        Ok(())
-    }
-}
-
 /// 周期安全巡检：探测调试器/注入/Hook 并返回待上报的去重事件枚举码。
 pub fn run_periodic_security_tick() -> Vec<&'static str> {
     let _ = antidebug::run_periodic_probes();
@@ -108,10 +86,5 @@ mod tests {
         assert_eq!(std::env::var(k2).as_deref(), Ok("ok"));
 
         std::env::remove_var(k2);
-    }
-
-    #[test]
-    fn signature_startup_check_succeeds_without_panic() {
-        assert!(verify_runtime_signature_startup().is_ok());
     }
 }

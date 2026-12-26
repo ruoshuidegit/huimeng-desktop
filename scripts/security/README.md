@@ -1,14 +1,15 @@
-# 商业安全构建与发版注入清单
+# 商业安全构建与发版注入清单（纯免费分发模式）
 
-## 1. 必配构建期安全变量（GitHub Secrets / Vars）
+## 1. 必配构建期免费安全变量（GitHub Secrets / Vars）
 
-正式发布 `commercial-gui,strict-signature-check` 构建前，注入以下变量：
+正式发布 `commercial-gui` 构建前，注入以下免费安全锚点（无需购买 Apple Developer ID 或 Windows 商业代码签名证书）：
 
-- `HM_TLS_SPKI_PINS`：`tapxflow.com` 主备双 Pin（逗号分隔的 32 字节 SHA-256 Base64），可通过 `python3 scripts/security/fetch-spki-pins.py --host tapxflow.com` 导出。
-- `HM_LEASE_PUBKEY_B64`：服务端 `GET /api/v1/desktop/entitlement/public-key` 返回的 32 字节 Ed25519 公钥（Base64）。
-- `HM_LEASE_KEY_EPOCH`：对应的密钥代次整数（默认 `1`）。
-- `HM_APPLE_TEAM_ID`：Apple Developer ID 10 位 TeamID（macOS `SecCodeCheckValidity` 锚点）。
-- `HM_WINDOWS_PUBLISHER_SHA256`：Windows Authenticode 发布者证书 64 位 SHA-256 指纹（`WinVerifyTrust` 锚点）。
+- `TAURI_SIGNING_PRIVATE_KEY`（Secret）：Tauri minisign 自动更新私钥（用户首次安装放行一次后，后续自动更新静默验签）。
+- `HM_LEASE_PUBKEY_B64`（Var / Secret）：服务端 `GET /api/v1/desktop/entitlement/public-key` 返回的 32 字节 Ed25519 公钥（Base64）。
+- `HM_LEASE_KEY_EPOCH`（Var，默认 `1`）：对应的密钥代次整数。
+- `HM_TLS_SPKI_PINS`（可选）：域名经 Cloudflare Universal SSL 自动换证时可留空，避免 CA 轮换断网；如需固定 Pin，可通过 `python3 scripts/security/fetch-spki-pins.py --host tapxflow.com` 导出。
+
+macOS 随包 FFmpeg 与应用本体统一使用免费 ad-hoc 签名（`codesign --force --sign -`），Windows 保持未签名并附官方 `SHASUMS256.txt` 校验文件。
 
 ## 2. 精准 LLVM 混淆（仅 `hm-security-core`）
 

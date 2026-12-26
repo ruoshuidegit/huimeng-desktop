@@ -2,9 +2,7 @@
 //!
 //! - Windows：调用 DPAPI (`CryptProtectData` / `CryptUnprotectData`) 绑定当前用户与主机 SID。
 //! - macOS / Unix：基于设备硬件 UUID + UID + HKDF-SHA256 派生密钥，使用 ChaCha20-Poly1305
-//!   落盘加密（权限 `0o600`）。待 Phase 3 Developer ID 签名到位后，可在
-//!   `cfg(all(target_os = "macos", feature = "strict-signature-check"))` 下切换至 Keychain，
-//!   避免当前无正式证书阶段每次重编译触发钥匙串授权弹窗。
+//!   落盘加密（权限 `0o600`），避免无付费证书模式下触发钥匙串授权弹窗。
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -217,8 +215,6 @@ mod platform {
     }
 
     fn derive_key(namespace: &str) -> Result<[u8; 32], String> {
-        // Phase 3：取得 Apple Developer ID 正式签名后，在 `strict-signature-check`
-        // 下优先将主密封密钥托管于 macOS Keychain（访问组绑定 TeamID）。
         let mut ikm = format!(
             "hm-vault-v1|{}|{}|{}",
             read_machine_anchor(),

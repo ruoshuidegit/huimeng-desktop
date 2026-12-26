@@ -31,7 +31,6 @@ required-features = ["cli-pro"]
 default = ["cli-pro"]
 editor-only = []
 commercial-gui = ["hm-security-core/commercial-gui"]
-strict-signature-check = ["hm-security-core/strict-signature-check"]
 cli-pro = []
 
 [build-dependencies]
