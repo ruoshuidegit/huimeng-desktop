@@ -722,6 +722,7 @@ mod tests {
             measured_true_peak_dbtp: None,
             protected_ranges_count: 1,
             safe_waste_count: 0,
+            ..Default::default()
         });
         // Protect 5s..11s dialogue window.
         proj.subtitles.push(SubtitleCue {

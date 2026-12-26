@@ -249,17 +249,19 @@ pub fn execute_headless(
 /// 单一真源：判断 RPC 方法是否不修改工程文件，避免 `execute_headless` 与 `dispatch_live_rpc` 漂移。
 pub fn should_skip_save(method: &str, params: &Value) -> bool {
     let is_dry_run = params["dry_run"].as_bool() == Some(true);
+    let persist = params["persist"].as_bool() == Some(true);
     matches!(
         method,
         "project.inspect"
             | "project.summary"
             | "review.list"
             | "score.cue_sheet"
-            | "score.auto_plan"
             | "score.bank"
             | "music.plan"
+            | "music.audit"
             | "score.separate_local_status"
-    ) || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"))
+    ) || (method == "score.auto_plan" && !persist)
+        || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"))
 }
 
 pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine: &str) -> Value {
@@ -311,6 +313,30 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
         .iter()
         .filter(|f| f.safe_to_trim && !f.in_speech)
         .count();
+    let intro_cards = project
+        .overlays
+        .iter()
+        .filter(|o| o.slot_type == "character_intro")
+        .count();
+    let has_script_context = super::script_context::current(project).is_some();
+    let cast_count = super::script_context::current(project)
+        .map(|ctx| ctx.characters.len())
+        .unwrap_or(0);
+    let bgm_clips = project
+        .audio_clips
+        .iter()
+        .filter(|c| c.track_id == "a3")
+        .count();
+    let polish_applied = project
+        .pending_drafts
+        .iter()
+        .rev()
+        .find(|d| d.source == "smart_polish")
+        .is_some_and(|d| d.status == super::model::DraftStatus::Applied)
+        || project
+            .last_polish_review
+            .as_ref()
+            .is_some_and(|r| r.no_changes && r.revision == project.revision);
     let name_short: String = project.name.chars().take(64).collect();
     let latest_mp4 = project.last_render.as_ref().map(|r| r.output_path.clone());
     let jianying_dir = project
@@ -330,12 +356,23 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
         "counts": {
             "video_clips": video_clips,
             "audio_clips": project.audio_clips.len(),
+            "bgm_clips": bgm_clips,
             "subtitles": project.subtitles.len(),
+            "intro_cards": intro_cards,
+            "cast_count": cast_count,
             "score_cues": score_cues,
             "open_notes": open_notes,
             "pending_drafts": pending_drafts,
             "qc_high": qc_high,
             "qc_medium": qc_medium,
+        },
+        "pipeline": {
+            "script_context": has_script_context,
+            "polish_applied": polish_applied,
+            "subtitle_enabled": project.packaging.subtitle_enabled && !project.subtitles.is_empty(),
+            "has_score": score_cues > 0 || bgm_clips > 0,
+            "music_density": project.audio_mix.music_density.as_deref().unwrap_or("standard"),
+            "ending_enabled": project.ending_preset.as_ref().is_some_and(|e| e.enabled),
         },
         "outputs": {
             "latest_mp4": latest_mp4,
@@ -671,9 +708,12 @@ pub fn execute_on_loaded_project(
                 .unwrap_or_default();
             let cues = parse_srt(&project.project_id, &srt_text, &glossary)?;
             let typo_count = cues.iter().filter(|c| c.typo_hint.is_some()).count();
+            push_project_snapshot(project, "导入字幕");
             project.subtitles = cues;
+            project.revision = project.revision.saturating_add(1);
             project.touch();
             Ok(json!({
+                "revision": project.revision,
                 "subtitle_count": project.subtitles.len(),
                 "typo_candidates": typo_count,
                 "subtitles": project.subtitles
@@ -923,6 +963,18 @@ pub fn execute_on_loaded_project(
                     }
                 };
             }
+            if params.get("music_density").is_some() {
+                let raw = match &params["music_density"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(s.as_str()),
+                    _ => {
+                        return Err(EditorError::invalid_input(
+                            "music_density 必须为字符串或 null",
+                        ))
+                    }
+                };
+                project.audio_mix.music_density = super::model::parse_music_density_param(raw)?;
+            }
             if project.audio_mix.bgm_seamless_non_overlap == Some(true) {
                 automix::enforce_bgm_seamless_non_overlap(&mut project.audio_clips, &project.audio_mix);
             }
@@ -1016,10 +1068,30 @@ pub fn execute_on_loaded_project(
             }))
         }
         "script.apply" => {
-            let context = serde_json::from_value(params["context"].clone())
+            let context: super::script_context::ScriptContext = serde_json::from_value(params["context"].clone())
                 .map_err(|_| EditorError::invalid_input("剧本分析结果不完整，请重新分析"))?;
+            let raw_silence_count = context
+                .scenes
+                .iter()
+                .filter(|s| s.direction.as_ref().is_some_and(|d| d.music_profile == "silence"))
+                .count();
+            let total_scenes = context.scenes.len();
             super::script_context::apply(project, context, params["pack_code"].as_str())?;
-            Ok(json!({ "revision": project.revision }))
+            let planned = super::story_music::plan_episode_scenes(
+                project,
+                super::story_music::MusicDensity::resolve(
+                    None,
+                    project.audio_mix.music_density.as_deref(),
+                    super::script_context::current(project),
+                ),
+            );
+            let rectified = planned.iter().filter(|s| s.rectified).count();
+            Ok(json!({
+                "revision": project.revision,
+                "scene_count": total_scenes,
+                "raw_silence_scenes": raw_silence_count,
+                "rectified_silence_scenes": rectified
+            }))
         }
         "clip.tag_scenes" => {
             let items = params["clips"]
@@ -1702,6 +1774,17 @@ pub fn execute_on_loaded_project(
         "music.plan" | "music.arrange" => {
             let tools = resolve_ffmpeg_tools()?;
             super::story_music::plan(project, &tools, params, method == "music.arrange")
+        }
+        "music.audit" => {
+            let tools = resolve_ffmpeg_tools().ok();
+            let video = opt_str(params, "video_path").map(PathBuf::from);
+            let density = opt_str(params, "music_density").or_else(|| opt_str(params, "density"));
+            Ok(super::music_audit::audit_project(
+                project,
+                tools.as_ref(),
+                video.as_deref(),
+                density,
+            ))
         }
         "score.cue_sheet" => scoring::build_project_cue_sheet(project, params),
         "score.auto_plan" => {

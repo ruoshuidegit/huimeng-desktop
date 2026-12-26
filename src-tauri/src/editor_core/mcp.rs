@@ -498,6 +498,65 @@ pub fn mcp_tools_spec() -> Value {
             }
         },
         {
+            "name": "hm_music_plan",
+            "description": "按全剧情绪曲线、声音三层分离与独立配乐密度（diegetic_only/restrained/standard/dense/adaptive）离线规划剧情配乐，自动纠偏过度 silence，输出曲库分析、缺失曲风与配乐审计。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "music_dir": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_music_arrange",
+            "description": "按情绪曲线与独立配乐密度将多种情绪曲目自动编排写入 A3 轨道并同步更新 score_plan（保留原文件、可撤销），同时返回自动配乐结果验收审计。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["expected_revision"],
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "expected_revision": { "type": "integer", "minimum": 0 },
+                    "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "music_dir": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_music_audit",
+            "description": "对时间线与最终导出 MP4 执行自动配乐结果验收（覆盖率、可听性、剧情内音乐与情绪BGM占比、曲目多样性、过度静音/闪避异常与 5 项分阶段状态）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "video_path": { "type": "string", "description": "可选：已导出的成片 MP4 绝对路径，用于实测音频验收" },
+                    "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "hm_score_auto_plan",
+            "description": "生成整集多段配乐方案（支持独立 music_density 密度与 reuse_mode 零扣费主题复用），自动纠偏过度 silence 并输出质量报告。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string" },
+                    "max_cues": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "target_duration_s": { "type": "integer", "minimum": 2, "maximum": 30 },
+                    "music_density": { "type": "string", "enum": ["diegetic_only", "restrained", "standard", "dense", "adaptive"] },
+                    "reuse_mode": { "type": "string", "enum": ["reuse_first", "library_only", "fresh"] },
+                    "persist": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "hm_review_resolve",
             "description": "更新指定审片批注状态为 addressed、dismissed 或重新打开 open。",
             "inputSchema": {
@@ -555,6 +614,10 @@ fn tool_to_rpc_method(name: &str) -> Option<&'static str> {
         "hm_project_summary" => Some("project.summary"),
         "hm_review_list" => Some("review.list"),
         "hm_review_add" => Some("review.add"),
+        "hm_music_plan" => Some("music.plan"),
+        "hm_music_arrange" => Some("music.arrange"),
+        "hm_music_audit" => Some("music.audit"),
+        "hm_score_auto_plan" => Some("score.auto_plan"),
         "hm_review_resolve" => Some("review.resolve"),
         _ => None,
     }
@@ -717,7 +780,7 @@ mod tests {
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "hm-edit");
         assert_eq!(lines[1]["id"], 2);
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 34);
+        assert_eq!(tools.len(), 38);
         assert!(!tools.iter().any(|t| t["name"] == "hm_dub_generate"));
         assert!(tools.iter().any(|t| t["name"] == "hm_score_submit"));
         assert!(tools.iter().any(|t| t["name"] == "hm_subtitle_import"));
@@ -726,6 +789,10 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "hm_review_list"));
         assert!(tools.iter().any(|t| t["name"] == "hm_review_add"));
         assert!(tools.iter().any(|t| t["name"] == "hm_review_resolve"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_music_plan"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_music_arrange"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_music_audit"));
+        assert!(tools.iter().any(|t| t["name"] == "hm_score_auto_plan"));
         assert_eq!(lines[2]["id"], 3);
         assert!(lines[2]["result"]["structuredContent"].is_object());
     }

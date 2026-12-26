@@ -10,7 +10,8 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-/// Collect protected speech intervals from subtitle cues and non-silent analysis spans.
+/// Collect protected speech intervals from subtitle cues, verified VAD speech spans,
+/// or sparse non-silent spans (avoiding treating continuous rain/engine noise as 100% speech).
 pub fn speech_protected_spans(project: &ProjectFile) -> Vec<(u64, u64)> {
     let mut spans: Vec<(u64, u64)> = project
         .subtitles
@@ -18,14 +19,29 @@ pub fn speech_protected_spans(project: &ProjectFile) -> Vec<(u64, u64)> {
         .filter(|c| c.end_ms > c.start_ms)
         .map(|c| (c.start_ms, c.end_ms))
         .collect();
+    for clip in &project.audio_clips {
+        if clip.track_id == "a2" && !clip.muted && clip.duration_ms > 0 && clip.stem_origin.as_deref() != Some("separated") {
+            spans.push((clip.start_ms, clip.end_ms()));
+        }
+    }
+    let total_dur = project.total_duration_ms();
     if let Some(analysis) = &project.last_analysis {
-        spans.extend(
-            analysis
+        if let Some(vad_speech) = &analysis.speech_spans {
+            spans.extend(vad_speech.iter().copied().filter(|(s, e)| e > s));
+        } else if spans.is_empty() {
+            // 仅当无字幕且无 VAD 人声区间时才回退 raw non_silent_spans，且排除 >=85% 的持续环境噪（雨声/引擎）。
+            let raw: Vec<(u64, u64)> = analysis
                 .non_silent_spans
                 .iter()
                 .copied()
-                .filter(|(s, e)| e > s),
-        );
+                .filter(|(s, e)| e > s)
+                .collect();
+            let merged_raw = merge_intervals(raw);
+            let covered: u64 = merged_raw.iter().map(|(s, e)| e - s).sum();
+            if total_dur == 0 || (covered as f64) < (total_dur as f64) * 0.85 {
+                spans.extend(merged_raw);
+            }
+        }
     }
     merge_intervals(spans)
 }

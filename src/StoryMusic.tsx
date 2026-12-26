@@ -2,42 +2,65 @@ import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatDurationShort, publicErr } from "./editorTools";
 import type { AudioMixSettings, ProjectFile } from "./LocalEditor";
+import { musicDensityNames, type MusicDensity } from "./scriptProfile";
 import { Icon } from "./EditorIcon";
 
 type Span = [number, number];
 interface Ducking {
   spans: Span[];
+  system_spans?: Span[];
   detected: number;
   attack_ms: number;
   release_ms: number;
   gain: number;
+  system_gain?: number;
+  continuous_ambient_detected?: boolean;
 }
 type Scene = {
   start_ms: number; end_ms: number; profile: string; name: string; emotion: string; evidence: string;
-  intensity: number; picks: { name: string; bpm: number | null; offset_ms: number; duration_ms: number }[];
+  intensity: number; sound_role?: string; dramatic_function?: string; rectified_from_silence?: boolean;
+  local_silence_tail_ms?: number; local_silence_head_ms?: number;
+  picks: { name: string; bpm: number | null; offset_ms: number; duration_ms: number }[];
 };
+interface MusicAuditSummary {
+  audible_bgm_coverage_ratio?: number;
+  bgm_coverage_ratio?: number;
+  unique_track_count?: number;
+  passed?: boolean;
+  anomalies?: { code: string; severity: string; message: string }[];
+}
 interface Plan {
   project_id: string;
   revision: number;
   tracks: number;
+  music_density?: MusicDensity;
+  rectified_silence_count?: number;
   ducking: Ducking;
   scenes: Scene[];
+  library_coverage?: { missing_moods?: { dramatic_function: string; licensed_library_suggestion: string }[] };
+  music_audit?: MusicAuditSummary;
+}
+
+function spanGainAt(spans: Span[], gain: number, attack: number, release: number, at: number) {
+  if (!spans.length || gain >= 1) return 1;
+  // 有序区间互不重叠；二分定位下一句，避免整集播放时逐帧遍历全部字幕。
+  let lo = 0, hi = spans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (spans[mid][1] + release <= at) lo = mid + 1;
+    else hi = mid;
+  }
+  const span = spans[lo];
+  if (!span || at + attack < span[0]) return 1;
+  const phase = Math.max(0, (span[0] - at) / attack, (at - span[1]) / release);
+  return gain + (1 - gain) * (0.5 - 0.5 * Math.cos(Math.PI * phase));
 }
 
 export function autoLevel(curve: Ducking, at: number) {
-  if (curve.gain >= 1) return 1;
   const { attack_ms: attack, release_ms: release } = curve;
-  // 有序区间互不重叠；二分定位下一句，避免整集播放时逐帧遍历全部字幕。
-  let lo = 0, hi = curve.spans.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (curve.spans[mid][1] + release <= at) lo = mid + 1;
-    else hi = mid;
-  }
-  const span = curve.spans[lo];
-  if (!span || at + attack < span[0]) return 1;
-  const phase = Math.max(0, (span[0] - at) / attack, (at - span[1]) / release);
-  return curve.gain + (1 - curve.gain) * (0.5 - 0.5 * Math.cos(Math.PI * phase));
+  const base = spanGainAt(curve.spans, curve.gain, attack, release, at);
+  if (!curve.system_spans?.length || curve.system_gain === undefined || curve.system_gain >= base) return base;
+  return Math.min(base, spanGainAt(curve.system_spans, curve.system_gain, attack, release, at));
 }
 
 export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings) {
@@ -48,6 +71,7 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
   const [loading, setLoading] = useState(false);
   const id = project?.project_id;
   const paths = useMemo(() => library && library.id === id ? library.paths : [], [library, id]);
+  const density: MusicDensity = (mix.music_density as MusicDensity | undefined) || "standard";
 
   useEffect(() => {
     if (!project) return;
@@ -55,14 +79,14 @@ export function useStoryMusic(project: ProjectFile | null, mix: AudioMixSettings
     setLoading(true);
     setError("");
     const timer = window.setTimeout(() => {
-      invoke<Plan>("editor_music_plan", { paths }).then((next) => {
+      invoke<Plan>("editor_music_plan", { paths, musicDensity: density }).then((next) => {
         if (current && next.project_id === project.project_id && next.revision === project.revision) setPlan(next);
       }).catch((err) => {
         if (current) setError(publicErr(err, "无法分析当前素材，请重新选择配乐"));
       }).finally(() => { if (current) setLoading(false); });
     }, 80);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [project, paths, scan]);
+  }, [project, paths, density, scan]);
 
   const valid = plan && plan.project_id === id && plan.revision === project?.revision ? plan : null;
   const ducking = useMemo<Ducking>(() => {
@@ -143,7 +167,9 @@ export function DuckControls({ curve, mix, change, time, busy }: {
         </label>
       </div>
       <small>{curve.spans.length ? "已识别 " + curve.spans.length + " 段对白 · 提前 160 ms 降低配乐" :
-        "将依据字幕和本机人声检测调整配乐"}{curve.detected > 0 && "（含人声检测）"}</small>
+        "将依据字幕和本机人声检测调整配乐"}{curve.detected > 0 && "（含人声检测）"}
+        {(curve.system_spans?.length ?? 0) > 0 && ` · 系统播报独立保护 ${curve.system_spans!.length} 段`}
+      </small>
     </>}
   </section>;
 }
@@ -154,12 +180,44 @@ export function StoryPanel({ state, mix, time, change, seek, apply, busy, locked
 }) {
   const { plan, ducking, error, loading, pick } = state;
   const active = plan?.scenes.find((row) => time >= row.start_ms && time < row.end_ms) ?? plan?.scenes[0];
+  const density: MusicDensity = (mix.music_density as MusicDensity | undefined) || "standard";
+  const audit = plan?.music_audit;
+  const missingMoods = plan?.library_coverage?.missing_moods ?? [];
   return <>
     <section className="hm-tool-card hm-story-panel">
       <div className="hm-inspector-head"><h3>剧情配乐</h3><small>{loading ? "本机分析中…" : (plan?.tracks ?? 0) + " 首候选"}</small></div>
+      <label className="hm-field">配乐密度（与剪辑力度独立）
+        <select aria-label="配乐密度" value={density} disabled={busy || loading}
+          onChange={(e) => change({ music_density: e.target.value as MusicDensity })}>
+          {(Object.entries(musicDensityNames) as [MusicDensity, string][]).map(([k, label]) => (
+            <option key={k} value={k}>{label}</option>
+          ))}
+        </select>
+      </label>
+      {audit && (
+        <small>
+          覆盖率 {Math.round((audit.audible_bgm_coverage_ratio ?? audit.bgm_coverage_ratio ?? 0) * 100)}%
+          {" · "}{audit.unique_track_count ?? 0} 首曲目
+          {(plan?.rectified_silence_count ?? 0) > 0 ? ` · 已自动纠偏 ${plan!.rectified_silence_count} 处过度静音` : ""}
+        </small>
+      )}
+      {audit?.anomalies?.filter((a) => a.severity === "error").map((a) => (
+        <div key={a.code} className="hs-warning" role="alert">{a.message}</div>
+      ))}
+      {missingMoods.length > 0 && (
+        <small>待补情绪曲目：{missingMoods.map((m) => m.dramatic_function).join("、")}</small>
+      )}
       {active && <>
         <div className="hm-story-now">
-          <strong>{active.emotion} · {active.name}</strong><span>{active.evidence}</span>
+          <strong>
+            {active.emotion} · {active.name}
+            {active.sound_role === "diegetic_music" ? "（剧情内音乐）" : active.sound_role === "dramatic_bgm" ? "（剧情 BGM）" : ""}
+            {active.dramatic_function && active.dramatic_function !== "留白" ? ` · ${active.dramatic_function}` : ""}
+          </strong>
+          <span>
+            {active.evidence}
+            {(active.local_silence_tail_ms ?? 0) > 0 ? ` · 尾段留白 ${(active.local_silence_tail_ms! / 1000).toFixed(1)}s` : ""}
+          </span>
         </div>
         <div className="hm-story-map" role="group" aria-label="剧情情绪分段">
           {plan?.scenes.map((row) => (

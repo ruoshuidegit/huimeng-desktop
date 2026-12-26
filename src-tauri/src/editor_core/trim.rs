@@ -313,6 +313,7 @@ mod tests {
             measured_true_peak_dbtp: None,
             protected_ranges_count: 0,
             safe_waste_count: 0,
+            ..Default::default()
         });
         p
     }

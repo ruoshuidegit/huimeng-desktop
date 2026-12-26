@@ -877,6 +877,7 @@ mod tests {
             measured_true_peak_dbtp: None,
             protected_ranges_count: 0,
             safe_waste_count: 1,
+            ..Default::default()
         });
         plan.decisions = vec![
             clip("clip_1", 0, 1000),

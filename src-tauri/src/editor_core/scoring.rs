@@ -2452,6 +2452,26 @@ pub fn plan_episode_cloud_score_with_lib(
     let max_cues = params["max_cues"].as_u64().unwrap_or(8).clamp(1, 16) as usize;
     let target_s = params["target_duration_s"].as_u64().unwrap_or(28).clamp(min_s, max_s);
     let include_silence = params["include_silence_gaps"].as_bool().unwrap_or(true);
+    let density_param = params["music_density"]
+        .as_str()
+        .or_else(|| params["density"].as_str());
+    let density = if let Some(raw) = density_param {
+        super::story_music::MusicDensity::from_str_opt(Some(raw)).ok_or_else(|| {
+            EditorError::invalid_input(format!(
+                "不支持的配乐密度档位 {raw}，仅支持 diegetic_only / restrained / standard / dense / adaptive"
+            ))
+        })?
+    } else {
+        super::story_music::MusicDensity::resolve(
+            None,
+            project.audio_mix.music_density.as_deref(),
+            super::script_context::current(project),
+        )
+    };
+    let (target_cov_min, target_cov_max) = density.coverage_band(super::script_context::current(project));
+    let mut rectified_silence_count = 0usize;
+    let mut diegetic_cue_count = 0usize;
+    let mut dramatic_bgm_cue_count = 0usize;
     let cps = if provider == "huimeng_cloud" {
         status.credits_per_second.unwrap_or(1.0).max(0.1)
     } else {
@@ -2502,29 +2522,31 @@ pub fn plan_episode_cloud_score_with_lib(
             .min_by_key(|&b| b.abs_diff(mid))
     };
 
-    if let Some(ctx) = super::script_context::current(project) {
-        let anchors = ctx.anchors(project);
-        let mut eligible: Vec<(u64, u64, bool, &super::script_context::ScriptScene, &super::script_context::SceneDirection)> = Vec::new();
-        for (idx, &(start_ms, scene)) in anchors.iter().enumerate() {
-            let end_ms = anchors.get(idx + 1).map_or(total_ms, |v| v.0);
-            if end_ms <= start_ms + 500 {
+    if let Some(_ctx) = super::script_context::current(project) {
+        // 统一走反过度静音纠偏 + 五档配乐密度 + 三类声音分层规划器
+        let planned = super::story_music::plan_episode_scenes(project, density);
+        let mut eligible: Vec<(usize, &super::story_music::PlannedEpisodeScene, bool)> = Vec::new();
+        for (idx, sc) in planned.iter().enumerate() {
+            if sc.rectified {
+                rectified_silence_count += 1;
+            }
+            if sc.end_ms <= sc.start_ms + 500 {
                 continue;
             }
-            let Some(dir) = scene.direction.as_ref() else {
-                continue;
-            };
-            if dir.music_profile == "silence" {
+            if sc.profile.id == "silence" || sc.music_end_ms <= sc.music_start_ms {
                 if include_silence {
                     draft_cues.push(json!({
                         "action": "silence",
-                        "start_ms": start_ms,
-                        "end_ms": end_ms,
-                        "duration_s": ((end_ms - start_ms) as f64 / 1000.0).round() as u64,
+                        "start_ms": sc.start_ms,
+                        "end_ms": sc.end_ms,
+                        "duration_s": ((sc.end_ms - sc.start_ms) as f64 / 1000.0).round() as u64,
                         "profile_id": "silence",
                         "profile_name": "留白・仅原声",
+                        "sound_role": "silence",
+                        "silence_kind": sc.silence_kind,
                         "tension": "calm",
-                        "title": scene.title,
-                        "reason": dir.music_reason,
+                        "title": sc.title,
+                        "reason": if sc.silence_reason.is_empty() { sc.evidence.clone() } else { sc.silence_reason.clone() },
                         "prompt_text": "",
                         "estimated_credits": 0.0,
                         "max_credits": 0.0,
@@ -2533,11 +2555,11 @@ pub fn plan_episode_cloud_score_with_lib(
                 }
                 continue;
             }
-            let next_is_silence = anchors
-                .get(idx + 1)
-                .and_then(|v| v.1.direction.as_ref())
-                .is_some_and(|d| d.music_profile == "silence");
-            eligible.push((start_ms, end_ms, next_is_silence, scene, dir));
+            let next_is_silence = sc.local_silence_tail_ms > 0
+                || planned
+                    .get(idx + 1)
+                    .is_some_and(|nx| nx.profile.id == "silence" || nx.music_end_ms <= nx.music_start_ms);
+            eligible.push((idx, sc, next_is_silence));
         }
 
         if !eligible.is_empty() && max_cues > 0 {
@@ -2549,10 +2571,10 @@ pub fn plan_episode_cloud_score_with_lib(
                     // 优先拆分真正超长的场次（>= 78s），其余场次保持 1 段主题铺满整场。
                     let best = (0..n)
                         .filter(|&i| {
-                            let span = eligible[i].1.saturating_sub(eligible[i].0);
+                            let span = eligible[i].1.music_end_ms.saturating_sub(eligible[i].1.music_start_ms);
                             slots[i] < 2 && span >= 78_000
                         })
-                        .max_by_key(|&i| eligible[i].1.saturating_sub(eligible[i].0));
+                        .max_by_key(|&i| eligible[i].1.music_end_ms.saturating_sub(eligible[i].1.music_start_ms));
                     let Some(i) = best else {
                         break;
                     };
@@ -2575,11 +2597,13 @@ pub fn plan_episode_cloud_score_with_lib(
 
             let last_sel_idx = selected.last().map(|&(idx, _)| idx);
             for (scene_idx, k) in selected {
-                let (start_ms, end_ms, next_is_silence, scene, dir) = eligible[scene_idx];
+                let (_, sc, next_is_silence) = eligible[scene_idx];
+                let start_ms = sc.music_start_ms;
+                let end_ms = sc.music_end_ms;
                 let span = end_ms.saturating_sub(start_ms);
                 let is_final = Some(scene_idx) == last_sel_idx && end_ms >= total_ms.saturating_sub(1_000);
-                // 紧接显式留白或尾场时严丝合缝铺满；其余中长场次仅在场尾留 5s 呼吸转场。
-                let breath_ms = if next_is_silence || is_final {
+                // 紧接显式留白、局部留白或尾场时严丝合缝铺满；其余中长场次仅在场尾留 5s 呼吸转场。
+                let breath_ms = if next_is_silence || is_final || sc.local_silence_tail_ms > 0 {
                     0
                 } else if span >= 38_000 {
                     5_000
@@ -2590,14 +2614,16 @@ pub fn plan_episode_cloud_score_with_lib(
                 if cover_end < start_ms.saturating_add(min_s * 1000) {
                     continue;
                 }
-                let profiles = scoring_profiles();
-                let profile = profiles
-                    .iter()
-                    .find(|sp| sp.id == dir.music_profile)
-                    .unwrap_or(&profiles[0]);
-                let tension = intensity_to_tension(dir.intensity);
+                if sc.sound_role == super::story_music::SoundRole::DiegeticMusic {
+                    diegetic_cue_count += 1;
+                } else {
+                    dramatic_bgm_cue_count += 1;
+                }
+                let profile = sc.profile;
+                let tension = intensity_to_tension(sc.intensity_ref);
+                let reason = sc.evidence.clone();
                 if k == 1 || cover_end.saturating_sub(start_ms) < 50_000 {
-                    raw_add_cues.push((start_ms, cover_end, scene.title.clone(), profile, tension, dir.music_reason.clone(), None));
+                    raw_add_cues.push((start_ms, cover_end, sc.title.clone(), profile, tension, reason, None));
                 } else {
                     let cut = split_midpoint_cut(start_ms, cover_end)
                         .unwrap_or_else(|| start_ms + cover_end.saturating_sub(start_ms) / 2);
@@ -2607,23 +2633,23 @@ pub fn plan_episode_cloud_score_with_lib(
                         raw_add_cues.push((
                             start_ms,
                             first_end,
-                            format!("{}・前段", scene.title),
+                            format!("{}・前段", sc.title),
                             profile,
                             tension,
-                            dir.music_reason.clone(),
+                            reason.clone(),
                             Some("本段为该场前段起势与铺垫乐句，尾拍自然过渡。".to_string()),
                         ));
                         raw_add_cues.push((
                             second_start,
                             cover_end,
-                            format!("{}・后段", scene.title),
+                            format!("{}・后段", sc.title),
                             profile,
                             tension,
-                            dir.music_reason.clone(),
+                            reason,
                             Some("本段为该场后段推高与收束乐句，与前段保持同一调式与主题动机。".to_string()),
                         ));
                     } else {
-                        raw_add_cues.push((start_ms, cover_end, scene.title.clone(), profile, tension, dir.music_reason.clone(), None));
+                        raw_add_cues.push((start_ms, cover_end, sc.title.clone(), profile, tension, reason, None));
                     }
                 }
             }
@@ -2669,7 +2695,7 @@ pub fn plan_episode_cloud_score_with_lib(
         }
     }
 
-    if raw_add_cues.is_empty() {
+    if raw_add_cues.is_empty() && density != super::story_music::MusicDensity::DiegeticOnly {
         let count = max_cues.min((total_ms / (min_s * 1000).max(8000)).max(1) as usize);
         let step = total_ms as f64 / count as f64;
         for idx in 0..count {
@@ -3121,13 +3147,23 @@ pub fn plan_episode_cloud_score_with_lib(
         ((snapped_count as f64 / non_overlap.len() as f64) * 1000.0).round() / 1000.0
     };
     let mut warnings = Vec::new();
-    if coverage_ratio < 0.65 {
-        warnings.push("配乐覆盖率低于 65%，建议增加段数或延长场次覆盖".to_string());
+    let cov_floor = if density == super::story_music::MusicDensity::DiegeticOnly {
+        0.0
+    } else {
+        target_cov_min
+    };
+    if cov_floor > 0.0 && coverage_ratio < cov_floor {
+        warnings.push(format!(
+            "当前「{}」模式下配乐覆盖率仅 {:.1}%（低于建议下限 {:.0}%），建议增加段数或延长场次覆盖",
+            density.label_cn(),
+            coverage_ratio * 100.0,
+            cov_floor * 100.0
+        ));
     }
-    if max_gap_ms > 20_000 {
-        warnings.push(format!("存在超过 20 秒的空白区间（{}s）", max_gap_ms / 1000));
+    if density != super::story_music::MusicDensity::DiegeticOnly && max_gap_ms > 25_000 {
+        warnings.push(format!("存在超过 25 秒的无配乐空白区间（{}s）", max_gap_ms / 1000));
     }
-    if !climax_covered {
+    if density != super::story_music::MusicDensity::DiegeticOnly && !climax_covered {
         warnings.push("全集高潮区间（55%–85%）缺少配乐覆盖".to_string());
     }
     if boundary_snapped_ratio < 0.85 {
@@ -3136,13 +3172,21 @@ pub fn plan_episode_cloud_score_with_lib(
     if unavailable_warned {
         warnings.push("部分场次未找到可用本地/系列曲库素材".to_string());
     }
+    let unique_moods: std::collections::HashSet<&str> = non_overlap.iter().map(|c| c.3.id).collect();
     let quality = json!({
+        "music_density": density.as_str(),
+        "music_density_label": density.label_cn(),
+        "target_coverage_range": [target_cov_min, target_cov_max],
         "coverage_ratio": coverage_ratio,
         "max_gap_ms": max_gap_ms,
         "real_scene_count": real_scene_count,
         "covered_scene_count": covered_scene_count,
         "climax_covered": climax_covered,
         "boundary_snapped_ratio": boundary_snapped_ratio,
+        "rectified_silence_count": rectified_silence_count,
+        "diegetic_cue_count": diegetic_cue_count,
+        "dramatic_bgm_cue_count": dramatic_bgm_cue_count,
+        "unique_mood_count": unique_moods.len(),
         "passed": warnings.is_empty(),
         "warnings": warnings
     });
@@ -3158,6 +3202,8 @@ pub fn plan_episode_cloud_score_with_lib(
         "mode_name": mode_name,
         "available": provider != "none" || new_generation_count == 0,
         "source": source_kind,
+        "music_density": density.as_str(),
+        "music_density_label": density.label_cn(),
         "reuse_mode": reuse_mode,
         "series_key": series_key,
         "palette_hash": pal_hash,
@@ -5034,6 +5080,7 @@ mod tests {
                 music_profile: profile.into(),
                 intensity,
                 music_reason: "测试配乐理由".into(),
+                ..Default::default()
             }),
         };
 
@@ -5289,6 +5336,7 @@ mod tests {
             beat: "冲突".into(), intent: "推进".into(), pace: "natural".into(),
             edit_hint: "切镜".into(), preserve_pause: false,
             music_profile: prof.into(), intensity, music_reason: "情绪推进".into(),
+            ..Default::default()
         };
         ep2.script_context = Some(super::super::script_context::ScriptContext {
             source_name: "大乾悍卒_第2集".into(),
@@ -5357,6 +5405,7 @@ mod tests {
             beat: "冲突".into(), intent: "推进".into(), pace: "natural".into(),
             edit_hint: "切镜".into(), preserve_pause: false,
             music_profile: prof.into(), intensity, music_reason: "情绪推进".into(),
+            ..Default::default()
         };
         p.script_context = Some(super::super::script_context::ScriptContext {
             source_name: "全新现代剧_第1集".into(),
@@ -5831,6 +5880,7 @@ mod tests {
                         music_profile: "daily".into(),
                         intensity: 40,
                         music_reason: "轻松开场".into(),
+                        ..Default::default()
                     }),
                 },
                 crate::editor_core::script_context::ScriptScene {
@@ -5848,6 +5898,7 @@ mod tests {
                         music_profile: "ambush".into(),
                         intensity: 90,
                         music_reason: "突然袭击".into(),
+                        ..Default::default()
                     }),
                 },
                 crate::editor_core::script_context::ScriptScene {
@@ -5865,6 +5916,7 @@ mod tests {
                         music_profile: "silence".into(),
                         intensity: 0,
                         music_reason: "保留原声".into(),
+                        ..Default::default()
                     }),
                 },
                 crate::editor_core::script_context::ScriptScene {
@@ -5882,6 +5934,7 @@ mod tests {
                         music_profile: "suspense".into(),
                         intensity: 50,
                         music_reason: "只有3秒".into(),
+                        ..Default::default()
                     }),
                 },
             ],

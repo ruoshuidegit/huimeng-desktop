@@ -185,12 +185,31 @@ pub fn decide_reconcile_action(
 }
 
 pub fn emit_cloud_auth_changed(app: &AppHandle, status: &CloudAuthStatus) {
-    if status.logged_in {
-        if let Some(bridge) = app.try_state::<crate::editor_bridge::EditorBridgeState>() {
-            let origin = crate::editor_bridge::resolve_bridge_site_origin(status);
-            bridge
-                .server
-                .update_bridge_identity(status.user.as_ref().map(|u| u.id), origin);
+    if let Some(bridge) = app.try_state::<crate::editor_bridge::EditorBridgeState>() {
+        let (_, prev_uid, prev_origin) = bridge.server.bridge_meta_snapshot();
+        let new_uid = if status.logged_in {
+            status.user.as_ref().map(|u| u.id)
+        } else {
+            None
+        };
+        let origin = crate::editor_bridge::resolve_bridge_site_origin(status);
+        let account_changed = !status.logged_in
+            || (prev_uid.is_some() && prev_uid != new_uid)
+            || (prev_origin.is_some()
+                && origin.is_some()
+                && prev_origin.as_deref() != origin.as_deref());
+        if account_changed && bridge.server.is_bridge_enabled() {
+            bridge.server.disable_bridge();
+        }
+        if status.logged_in {
+            bridge.server.update_bridge_identity(new_uid, origin.clone());
+            if !bridge.server.is_bridge_enabled() {
+                let _ = crate::editor_bridge::try_restore_persisted_bridge(&bridge.server, status);
+            }
+            let _ = crate::editor_core::server::write_local_engine_manifest(
+                bridge.server.is_bridge_enabled(),
+                origin.as_deref(),
+            );
         }
     }
     let _ = app.emit_to(crate::LOCAL_EDITOR_WINDOW, "cloud-auth-changed", status);
@@ -467,6 +486,7 @@ pub async fn reconcile_now(app: AppHandle) {
         ReconcileAction::LogoutDesktop { .. } => {
             if let Some(bridge) = app.try_state::<crate::editor_bridge::EditorBridgeState>() {
                 bridge.server.disable_bridge();
+                let _ = crate::editor_core::server::write_bridge_preference(false, None, None);
             }
             if let Ok(status) = cloud::cloud_logout_local_only() {
                 emit_cloud_auth_changed(&app, &status);
@@ -519,8 +539,11 @@ pub async fn reconcile_now(app: AppHandle) {
                         mem.prev_web_uid = Some(user_id);
                     }
                     emit_cloud_auth_changed(&app, &status);
+                    let app_lease = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = cloud::cloud_refresh_entitlement_lease(proxy).await;
+                        if cloud::cloud_refresh_entitlement_lease(proxy).await.is_ok() {
+                            crate::editor_bridge::sync_bridge_after_lease_refresh(&app_lease);
+                        }
                     });
                 }
                 Err(err) => {
@@ -533,6 +556,13 @@ pub async fn reconcile_now(app: AppHandle) {
 
 pub async fn notify_desktop_logged_in(app: AppHandle, status: CloudAuthStatus) {
     emit_cloud_auth_changed(&app, &status);
+    let app_lease = app.clone();
+    let lease_proxy = crate::resolve_proxy_settings(&app).proxy_url().ok().flatten();
+    tauri::async_runtime::spawn(async move {
+        if cloud::cloud_refresh_entitlement_lease(lease_proxy).await.is_ok() {
+            crate::editor_bridge::sync_bridge_after_lease_refresh(&app_lease);
+        }
+    });
     let Some(state) = app.try_state::<SsoBridgeState>() else {
         return;
     };

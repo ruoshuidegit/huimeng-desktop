@@ -680,6 +680,7 @@ pub fn run() {
             editor_bridge::editor_pick_music_pool,
             editor_bridge::editor_music_plan,
             editor_bridge::editor_arrange_music,
+            editor_bridge::editor_music_audit,
             editor_bridge::editor_score_cue_sheet,
             editor_bridge::editor_score_auto_plan,
             editor_bridge::editor_score_batch,

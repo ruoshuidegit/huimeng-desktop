@@ -410,11 +410,33 @@ pub struct ContactSheetInfo {
     pub tile_height: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AudioSceneClassification {
+    #[serde(default)]
+    pub has_continuous_ambient: bool,
+    #[serde(default)]
+    pub ambient_coverage_ratio: f64,
+    #[serde(default)]
+    pub speech_coverage_ratio: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_broadcast_spans: Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_sfx_spans: Vec<(u64, u64)>,
+    #[serde(default)]
+    pub original_music_suspected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub original_music_spans: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AnalysisSummary {
     pub analyzed_at: String,
     pub shots: Vec<ShotSegment>,
     pub non_silent_spans: Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_spans: Option<Vec<(u64, u64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_classification: Option<AudioSceneClassification>,
     pub measured_lufs: Option<f64>,
     pub measured_true_peak_dbtp: Option<f64>,
     pub protected_ranges_count: usize,
@@ -975,6 +997,23 @@ pub struct AudioMixSettings {
     pub dialogue_space_filter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambient_bed_lpf_hz: Option<u32>,
+    /// 自动配乐密度档位（与剪辑力度独立）：
+    /// `"diegetic_only"` | `"restrained"` | `"standard"` | `"dense"` | `"adaptive"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_density: Option<String>,
+}
+
+pub fn parse_music_density_param(raw: Option<&str>) -> Result<Option<String>, EditorError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "diegetic_only" | "restrained" | "standard" | "dense" | "adaptive" => Ok(Some(lower)),
+        _ => Err(EditorError::invalid_input(format!(
+            "不支持的配乐密度档位 {val}，仅支持 diegetic_only / restrained / standard / dense / adaptive"
+        ))),
+    }
 }
 
 fn default_music_duck() -> bool { true }
@@ -1000,6 +1039,7 @@ impl Default for AudioMixSettings {
             audio_finish_preset: None,
             dialogue_space_filter: None,
             ambient_bed_lpf_hz: None,
+            music_density: None,
         }
     }
 }
@@ -1273,6 +1313,8 @@ pub struct RenderReport {
     pub quiet_hf_hiss_p10_dbfs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hf_hiss_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_audit: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1313,6 +1355,17 @@ pub struct ClipZipEntry {
     pub duration_ms: u64,
     pub size_bytes: u64,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolishReviewRecord {
+    pub revision: u64,
+    pub aggressiveness: String,
+    pub no_changes: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub reviewed_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1384,6 +1437,8 @@ pub struct ProjectFile {
     pub last_clips_zip_export: Option<ClipsZipExportReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_binding: Option<CloudBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_polish_review: Option<PolishReviewRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_notes: Vec<ReviewNote>,
     pub updated_at: String,
@@ -1748,6 +1803,7 @@ pub fn init_project_from_media_list(
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: None,
+        last_polish_review: None,
         review_notes: Vec::new(),
         updated_at: now_iso(),
     })
@@ -1865,6 +1921,7 @@ pub fn init_project_from_cloud_clips(
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: Some(binding),
+        last_polish_review: None,
         review_notes: Vec::new(),
         updated_at: now_iso(),
     })

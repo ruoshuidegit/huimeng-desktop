@@ -56,8 +56,9 @@ fn usage_text() -> &'static str {
   hm-edit export stems [--project <HMPROJ>] [--format wav|mp3] [--output <ZIP_FILE>] [--target-lufs -16.0] [--no-duck] [--no-subtitles]
   hm-edit export clips-zip [--project <HMPROJ>] [--output <ZIP_FILE>] [--no-audio]
   hm-edit score status
-  hm-edit music plan [--project <HMPROJ>]
-  hm-edit music arrange [--project <HMPROJ>] --expected-revision <N> --confirm
+  hm-edit music plan [--project <HMPROJ>] [--density diegetic_only|restrained|standard|dense|adaptive] [--music-dir <DIR>]
+  hm-edit music arrange [--project <HMPROJ>] --expected-revision <N> [--density diegetic_only|restrained|standard|dense|adaptive] [--music-dir <DIR>] --confirm
+  hm-edit music audit [--project <HMPROJ>] [--video <MP4_FILE>] [--density diegetic_only|restrained|standard|dense|adaptive]
   hm-edit score profiles
   hm-edit score jobs
   hm-edit script apply [--project <HMPROJ>] --expected-revision <N> (--input <JSON> | --input -) [--pack-code <CODE>]
@@ -140,6 +141,7 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "tension" | "chunk-s" | "stems" | "max-credits" | "max-cues" | "batch-id" | "pack-code"
             | "reuse-mode" | "series-key" | "max-unique" | "drafts"
             | "audio-finish-preset" | "dialogue-space-filter" | "ambient-bed-lpf-hz"
+            | "density" | "music-density" | "music-dir"
             | "status" | "target-type" | "target-id" | "category" | "comment" | "note-id" => {
                 if i + 1 >= args.len() {
                     return Err(EditorError::invalid_input(format!("参数 --{key} 缺少取值")));
@@ -782,6 +784,9 @@ fn run() -> Result<Option<Value>, EditorError> {
                     .map_err(|_| EditorError::invalid_input("--ambient-bed-lpf-hz 必须为整数"))?;
                 params["ambient_bed_lpf_hz"] = json!(hz);
             }
+            if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
+                params["music_density"] = json!(d);
+            }
             dispatch_smart("audio.mix", &params, proj_ref)?
         }
         ("project", "summary") => {
@@ -903,14 +908,40 @@ fn run() -> Result<Option<Value>, EditorError> {
         ("score", "status") => dispatch_smart("score.status", &json!({}), proj_ref)?,
         ("score", "profiles") => dispatch_smart("score.profiles", &json!({}), proj_ref)?,
         ("score", "jobs") => dispatch_smart("score.jobs", &json!({}), proj_ref)?,
-        ("music", "plan") => dispatch_smart("music.plan", &json!({}), proj_ref)?,
+        ("music", "plan") => {
+            let mut params = json!({});
+            if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
+                params["music_density"] = json!(d);
+            }
+            if let Some(dir) = parsed.flags.get("music-dir") {
+                params["music_dir"] = json!(dir);
+            }
+            dispatch_smart("music.plan", &params, proj_ref)?
+        }
         ("music", "arrange") => {
             if !parsed.booleans.contains("confirm") {
                 return Err(EditorError::invalid_input("重新排布 A3 配乐需传入 --confirm"));
             }
             let rev = parsed.flags.get("expected-revision").and_then(|v|v.parse::<u64>().ok())
                 .ok_or_else(||EditorError::invalid_input("需指定 --expected-revision"))?;
-            dispatch_smart("music.arrange", &json!({"expected_revision":rev}), proj_ref)?
+            let mut params = json!({"expected_revision": rev});
+            if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
+                params["music_density"] = json!(d);
+            }
+            if let Some(dir) = parsed.flags.get("music-dir") {
+                params["music_dir"] = json!(dir);
+            }
+            dispatch_smart("music.arrange", &params, proj_ref)?
+        }
+        ("music", "audit") => {
+            let mut params = json!({});
+            if let Some(v) = parsed.multi_videos.first().or_else(|| parsed.flags.get("video")) {
+                params["video_path"] = json!(v);
+            }
+            if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
+                params["music_density"] = json!(d);
+            }
+            dispatch_smart("music.audit", &params, proj_ref)?
         }
         ("score", "cue-sheet") => {
             let mut params = json!({});
@@ -1069,6 +1100,9 @@ fn run() -> Result<Option<Value>, EditorError> {
             if let Some(rm) = parsed.flags.get("reuse-mode") {
                 params["reuse_mode"] = json!(rm);
             }
+            if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
+                params["music_density"] = json!(d);
+            }
             if let Some(sk) = parsed.flags.get("series-key") {
                 params["series_key"] = json!(sk);
             }
@@ -1100,6 +1134,9 @@ fn run() -> Result<Option<Value>, EditorError> {
             }
             if let Some(rm) = parsed.flags.get("reuse-mode") {
                 params["reuse_mode"] = json!(rm);
+            }
+            if let Some(d) = parsed.flags.get("density").or_else(|| parsed.flags.get("music-density")) {
+                params["music_density"] = json!(d);
             }
             if let Some(sk) = parsed.flags.get("series-key") {
                 params["series_key"] = json!(sk);

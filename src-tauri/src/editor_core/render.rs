@@ -1263,6 +1263,17 @@ fn compose_with_policy(
         super::shot_sound::AudioQcScan::default()
     };
 
+    let music_audit = if probed.has_audio {
+        Some(super::music_audit::audit_project(
+            project,
+            Some(tools),
+            Some(&clean_out),
+            None,
+        ))
+    } else {
+        None
+    };
+
     let report = RenderReport {
         output_path: clean_out.display().to_string(),
         decoded_duration_ms: probed.duration_ms,
@@ -1275,6 +1286,7 @@ fn compose_with_policy(
         mono_phase_warnings: audio_qc.mono_phase_warnings,
         quiet_hf_hiss_p10_dbfs: audio_qc.quiet_hf_hiss_p10_dbfs,
         hf_hiss_warning: audio_qc.hf_hiss_warning,
+        music_audit,
     };
     Ok(report)
 }

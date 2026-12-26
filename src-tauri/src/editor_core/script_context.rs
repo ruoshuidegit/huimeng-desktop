@@ -40,7 +40,18 @@ pub struct ScriptScene {
     pub direction: Option<SceneDirection>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SilenceWindow {
+    /// `"whole"` | `"head"` | `"tail"` | `"range"`
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SceneDirection {
     pub beat: String,
@@ -51,6 +62,42 @@ pub struct SceneDirection {
     pub music_profile: String,
     pub intensity: u8,
     pub music_reason: String,
+    /// 声音分层角色：`"dramatic_bgm"` | `"diegetic_music"` | `"ambient_sfx"` | `"silence"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_role: Option<String>,
+    /// 留白层级：`"no_bgm"` | `"duck_bgm"` | `"keep_ambient"` | `"keep_diegetic"` | `"full_silence"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_kind: Option<String>,
+    /// 局部留白窗口（避免因 2 秒停顿而让整段 30 秒场景全部静音）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_window: Option<SilenceWindow>,
+    /// 剧情功能（开场钩子 / 悬念铺垫 / 危机爆发 / 反转 / 结尾悬念等）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story_function: Option<String>,
+    /// 冲突强度（0..=100）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_level: Option<u8>,
+    /// 悬念程度（0..=100）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspense_level: Option<u8>,
+    /// 动作强度（0..=100）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_level: Option<u8>,
+    /// 节奏变化描述
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rhythm_change: Option<String>,
+    /// 情绪转折点描述
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emotion_turn: Option<String>,
+    /// 音乐进入时机提示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_entry_hint: Option<String>,
+    /// 音乐退出时机提示
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_exit_hint: Option<String>,
+    /// 留白的具体戏剧理由（非空时参与合理留白判定）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,8 +110,12 @@ pub struct Character {
 }
 
 impl ScriptContext {
+    pub fn is_trusted_source(source: &str) -> bool {
+        matches!(source, "codex" | "cloud")
+    }
+
     pub fn is_codex(&self) -> bool {
-        self.analysis_source == "codex" && self.validate().is_ok()
+        Self::is_trusted_source(&self.analysis_source) && self.validate().is_ok()
     }
 
     pub(super) fn validate(&self) -> Result<(), EditorError> {
@@ -76,7 +127,7 @@ impl ScriptContext {
                 && !s.contains("drama-media:")
         };
         let pace = |v: &str| matches!(v, "fast" | "natural" | "calm");
-        if self.analysis_source != "codex"
+        if !Self::is_trusted_source(&self.analysis_source)
             || !text(&self.era, 48)
             || !text(&self.genre, 64)
             || !text(&self.style, 80)
@@ -123,6 +174,24 @@ impl ScriptContext {
                     || !pace(&d.pace)
                     || !text(&d.music_reason, 120)
                     || d.intensity > 100
+                    || d.conflict_level.is_some_and(|v| v > 100)
+                    || d.suspense_level.is_some_and(|v| v > 100)
+                    || d.action_level.is_some_and(|v| v > 100)
+                    || d.sound_role.as_deref().is_some_and(|r| {
+                        !matches!(r, "dramatic_bgm" | "diegetic_music" | "ambient_sfx" | "silence")
+                    })
+                    || d.silence_kind.as_deref().is_some_and(|k| {
+                        !matches!(k, "no_bgm" | "duck_bgm" | "keep_ambient" | "keep_diegetic" | "full_silence")
+                    })
+                    || d.silence_window.as_ref().is_some_and(|w| {
+                        !matches!(w.mode.as_str(), "whole" | "head" | "tail" | "range")
+                    })
+                    || d.story_function.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 80))
+                    || d.rhythm_change.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 80))
+                    || d.emotion_turn.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 100))
+                    || d.music_entry_hint.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 100))
+                    || d.music_exit_hint.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 100))
+                    || d.silence_reason.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 120))
                     || if d.music_profile == "silence" {
                         d.intensity != 0
                     } else {
@@ -379,83 +448,15 @@ pub fn score_plan_from_script(p: &ProjectFile, context: &ScriptContext) -> Optio
     if total == 0 || context.scenes.is_empty() {
         return None;
     }
-    let anchors = context.anchors(p);
-    if anchors.is_empty() {
-        return None;
-    }
-    let mut cues = Vec::new();
-    for (i, (start_ms, scene)) in anchors.iter().enumerate() {
-        let end_ms = anchors
-            .get(i + 1)
-            .map(|(next_start, _)| *next_start)
-            .unwrap_or(total)
-            .min(total);
-        if end_ms <= *start_ms {
-            continue;
-        }
-        let action = match scene.direction.as_ref().map(|d| d.music_profile.as_str()) {
-            Some("silence") => "silence",
-            Some(_) => "add",
-            None => "keep",
-        };
-        let reason = scene
-            .direction
-            .as_ref()
-            .map(|d| {
-                if d.music_reason.trim().is_empty() {
-                    scene.mood.clone()
-                } else {
-                    d.music_reason.clone()
-                }
-            })
-            .unwrap_or_else(|| scene.mood.clone());
-        let intensity = scene
-            .direction
-            .as_ref()
-            .map(|d| (d.intensity as f64 / 100.0).clamp(0.15, 0.85))
-            .unwrap_or(0.32);
-        let gain = if action == "silence" { 0.0 } else { (intensity * 0.45).clamp(0.12, 0.45) };
-        let title: String = scene.title.trim().chars().take(80).collect();
-        cues.push(super::model::ScoreCue {
-            title: if title.is_empty() { format!("第{}场", i + 1) } else { title },
-            reason: reason.chars().take(300).collect(),
-            music_prompt: if action == "add" {
-                format!("{} {} {}", context.era, context.tone, scene.mood)
-                    .trim()
-                    .chars()
-                    .take(800)
-                    .collect()
-            } else {
-                String::new()
-            },
-            action: action.to_string(),
-            start_ms: *start_ms,
-            end_ms,
-            locked: false,
-            bed_id: None,
-            bed_in_ms: 0,
-            music_id: None,
-            music_in_ms: 0,
-            auto_mix: action == "add",
-            gain,
-            fade_in_ms: if action == "add" { 400 } else { 0 },
-            return_ms: if action == "add" { 400 } else { 0 },
-            local_bed_path: None,
-            local_music_path: None,
-            local_source: Some("script_scene".to_string()),
-        });
-    }
-    if cues.is_empty() {
-        return None;
-    }
-    let plan = super::model::ScorePlan {
-        cues,
-        source_key: super::model::compute_score_source_key(p),
-        materialized: Some(false),
-        created_track_ids: None,
-    };
-    super::model::validate_score_plan(&plan).ok()?;
-    Some(plan)
+    // 复用整集反过度静音纠偏与配乐密度规划器，避免仅因脚本大量标 silence 就落盘空配乐方案。
+    let mut shadow = p.clone();
+    shadow.script_context = Some(context.clone());
+    let density = super::story_music::MusicDensity::resolve(
+        None,
+        p.audio_mix.music_density.as_deref(),
+        Some(context),
+    );
+    super::story_music::build_score_plan_from_episode(&shadow, density)
 }
 
 pub fn apply(
@@ -642,6 +643,7 @@ mod tests {
                 music_profile: profile.into(),
                 intensity,
                 music_reason: "理由".into(),
+                ..Default::default()
             }),
         }
     }
@@ -753,5 +755,49 @@ mod tests {
         assert_eq!(parse_scene_number_from_label("第5场 · 片段1"), Some(4));
         assert_eq!(parse_scene_number_from_label("#3-2"), Some(2));
         assert_eq!(parse_scene_number_from_label("sc04_cut"), Some(3));
+    }
+
+    #[test]
+    fn cloud_analysis_source_validates_applies_and_powers_current_context() {
+        let mut p = init_project_from_media(
+            None,
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "/tmp/a.mp4".into(),
+                duration_ms: 15_000,
+                width: 1080,
+                height: 1920,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 100,
+                sha256_prefix: "abc".into(),
+                preview: None,
+            },
+        );
+        let mut ctx = ScriptContext {
+            source_name: "ep1.txt".into(),
+            analysis_source: "cloud".into(),
+            episode_arc: "首集立人设".into(),
+            edit_genre: "drama".into(),
+            recommended_pack: "gufeng_ink".into(),
+            genre: "古装".into(),
+            era: "北境".into(),
+            style: "写实".into(),
+            tone: "肃杀".into(),
+            palette: "古琴".into(),
+            synopsis: "简介".into(),
+            pace: "natural".into(),
+            characters: vec!["陆衡".into()],
+            cast: vec![],
+            scenes: vec![scene("1-1 开场", 0, "vigilance", 55)],
+        };
+        assert!(ctx.is_codex());
+        apply(&mut p, ctx.clone(), Some("gufeng_ink")).unwrap();
+        assert!(current(&p).is_some());
+        assert_eq!(current(&p).unwrap().characters, vec!["陆衡"]);
+
+        ctx.analysis_source = "legacy".into();
+        assert!(!ctx.is_codex());
+        assert!(ctx.validate().is_err());
     }
 }

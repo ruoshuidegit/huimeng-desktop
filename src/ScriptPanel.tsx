@@ -98,7 +98,10 @@ function SceneCard({ scene, index, aligned, change }: {
         <input type="range" min={muted ? 0 : 1} max={100} disabled={muted} value={d.intensity}
           onChange={e => change({ ...scene, direction: { ...d, intensity: Number(e.target.value) } })} />
       </label>
-      <small className="hm-script-wide">分析依据 · {d.music_reason}</small>
+      <small className="hm-script-wide">
+        分析依据 · {d.music_reason}
+        {d.sound_role === "diegetic_music" ? "（剧情内音乐）" : d.sound_role === "dramatic_bgm" ? "（剧情情绪 BGM）" : ""}
+      </small>
     </div>
   </details>;
 }

@@ -1323,11 +1323,51 @@ pub fn analyze_project_media(
         None
     };
 
-    // Temporarily populate non_silent_spans on project so overlaps_speech works consistently.
+    // 区分“有声音(non_silent_spans)”与“真实人声/系统播报(speech_spans)”，避免持续雨声/引擎声锁死人声保护。
+    let mut raw_speech_spans: Vec<(u64, u64)> = project
+        .subtitles
+        .iter()
+        .filter(|s| s.end_ms > s.start_ms)
+        .map(|s| (s.start_ms, s.end_ms))
+        .collect();
+    for clip in &ordered_clips {
+        let Some(asset) = project.find_media(&clip.media_id).filter(|a| a.has_audio) else {
+            continue;
+        };
+        let has_subs_in_clip = project
+            .subtitles
+            .iter()
+            .any(|s| s.start_ms < clip.end_ms() && s.end_ms > clip.start_ms);
+        if has_subs_in_clip {
+            continue;
+        }
+        let src_used = clip
+            .source_used_ms()
+            .min(asset.duration_ms.saturating_sub(clip.source_in_ms));
+        if let Ok(vad_spans) =
+            super::dialogue::scan(tools, Path::new(&asset.path), clip.source_in_ms, src_used)
+        {
+            let rate = clip.speed.max(0.1);
+            for (a, b) in vad_spans {
+                let s = clip.start_ms + (a as f64 / rate).round() as u64;
+                let e = (clip.start_ms + (b as f64 / rate).round() as u64).min(clip.end_ms());
+                if e > s {
+                    raw_speech_spans.push((s, e));
+                }
+            }
+        }
+    }
+    let speech_spans = merge_intervals(raw_speech_spans);
+    let audio_classification =
+        super::dialogue::detect_audio_layers(tools, project, &non_silent_spans, &speech_spans);
+
+    // Temporarily populate speech_spans and non_silent_spans so overlaps_speech uses true speech protection.
     project.last_analysis = Some(AnalysisSummary {
         analyzed_at: now_iso(),
         shots: all_shots.clone(),
         non_silent_spans: non_silent_spans.clone(),
+        speech_spans: Some(speech_spans.clone()),
+        audio_classification: Some(audio_classification.clone()),
         measured_lufs,
         measured_true_peak_dbtp: max_true_peak,
         protected_ranges_count: 0,
@@ -1467,6 +1507,8 @@ pub fn analyze_project_media(
         analyzed_at: now_iso(),
         shots: all_shots,
         non_silent_spans,
+        speech_spans: Some(speech_spans),
+        audio_classification: Some(audio_classification),
         measured_lufs,
         measured_true_peak_dbtp: max_true_peak,
         protected_ranges_count,

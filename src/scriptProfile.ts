@@ -9,9 +9,28 @@ export const scoreNames = {
   lively: "欢快与诙谐", epic: "史诗与揭示", quiet: "温柔与回忆", daily: "市井与日常",
   silence: "留白 · 仅原声",
 };
+export type MusicDensity = "diegetic_only" | "restrained" | "standard" | "dense" | "adaptive";
+export const musicDensityNames: Record<MusicDensity, string> = {
+  diegetic_only: "仅剧情内音乐",
+  restrained: "克制配乐（30%–50%）",
+  standard: "标准短剧配乐（60%–80%）",
+  dense: "高密度配乐（80%–95%）",
+  adaptive: "AI 自适应",
+};
 export type Direction = {
   beat: string; intent: string; pace: keyof typeof paceNames; edit_hint: string; preserve_pause: boolean;
   music_profile: keyof typeof scoreNames; intensity: number; music_reason: string;
+  sound_role?: "dramatic_bgm" | "diegetic_music" | "ambient_sfx" | "silence";
+  silence_kind?: "no_bgm" | "duck_bgm" | "keep_ambient" | "keep_diegetic" | "full_silence";
+  story_function?: string;
+  conflict_level?: number;
+  suspense_level?: number;
+  action_level?: number;
+  rhythm_change?: string;
+  emotion_turn?: string;
+  music_entry_hint?: string;
+  music_exit_hint?: string;
+  silence_reason?: string;
 };
 export type ScriptScene = {
   title: string; mood: string; position: number; cue_id?: string | null; direction?: Direction | null;

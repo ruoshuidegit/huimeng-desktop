@@ -114,6 +114,8 @@ pub struct VerifiedReport {
     pub quiet_hf_hiss_p10_dbfs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hf_hiss_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_audit: Option<serde_json::Value>,
     pub triage_summary: TriageSummary,
     pub passed: bool,
     pub stages_completed: Vec<String>,
@@ -402,6 +404,19 @@ pub fn run_post_finish(
         .any(|i| i.kind == "word_boundary_cut");
     let passed = duration_ok && fps_ok && !has_cut_error && triage_summary.major_reshoot_count == 0;
     stages_completed.push("qc_verify".into());
+    let music_audit = if probed.has_audio {
+        Some(super::music_audit::audit_project(
+            project,
+            Some(tools),
+            Some(&clean_out),
+            None,
+        ))
+    } else {
+        None
+    };
+    if music_audit.is_some() {
+        stages_completed.push("music_audit".into());
+    }
 
     let interpolated_segments = segments.iter().filter(|s| s.allow_interpolate).count();
     let frozen_or_black_segments = segments.len().saturating_sub(interpolated_segments);
@@ -441,6 +456,7 @@ pub fn run_post_finish(
         mono_phase_warnings,
         quiet_hf_hiss_p10_dbfs,
         hf_hiss_warning,
+        music_audit,
         triage_summary,
         passed,
         stages_completed,

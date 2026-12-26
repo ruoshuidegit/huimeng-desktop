@@ -732,6 +732,8 @@ pub struct TakeBoardResponse {
     #[serde(default, deserialize_with = "null_default")]
     #[allow(dead_code)]
     pub downloadable_count: i64,
+    #[serde(default)]
+    pub delivery_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1012,6 +1014,12 @@ fn load_session_from(path: &Path) -> Option<CloudSession> {
 }
 
 fn save_session_atomic(path: &Path, session: &CloudSession) -> Result<(), EditorError> {
+    if let Some(prev) = load_session_from(path) {
+        let same_user = prev.user.id == session.user.id && is_same_origin(&prev.base_url, &session.base_url);
+        if !same_user {
+            super::entitlement::clear_signed_lease();
+        }
+    }
     let legacy = legacy_session_path_for(path);
     super::secure_store::save_encrypted_json(path, legacy.as_deref(), "cloud-session", session)
 }
@@ -3793,6 +3801,7 @@ async fn cloud_pull_episodes_at(
             let mut total_skipped_clips = 0usize;
             let mut total_cached_clips = 0usize;
             let mut included_episodes: Vec<CloudEpisodeItem> = Vec::new();
+            let mut merged_delivery_fp: Option<String> = None;
 
             for (idx, ep) in episodes.iter().enumerate() {
                 if cancel_flag.load(Ordering::Relaxed) {
@@ -3815,6 +3824,14 @@ async fn cloud_pull_episodes_at(
                 let bp = format!("/api/v1/drama/episodes/{}/video-draft-take-board", ep.id);
                 let (_, board) =
                     authed_get_json_at::<TakeBoardResponse>(session_path, &bp, proxy_url).await?;
+                if let Some(fp) = board
+                    .delivery_fingerprint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    merged_delivery_fp = Some(fp.to_string());
+                }
                 let resolved = resolve_board_clips(
                     ep.id,
                     ep.episode_number,
@@ -3935,7 +3952,11 @@ async fn cloud_pull_episodes_at(
                 episode_numbers: included_episodes.iter().map(|e| e.episode_number).collect(),
                 clip_scope: req.scope.as_str().to_string(),
                 pulled_at: now_iso(),
-                delivery_fingerprint: None,
+                delivery_fingerprint: if included_episodes.len() == 1 {
+                    merged_delivery_fp
+                } else {
+                    None
+                },
             };
             let mut project =
                 init_project_from_cloud_clips(proj_name.clone(), clip_inputs, markers, binding)?;
@@ -4252,7 +4273,12 @@ async fn cloud_pull_episodes_at(
                     episode_numbers: vec![ep.episode_number],
                     clip_scope: req.scope.as_str().to_string(),
                     pulled_at: now_iso(),
-                    delivery_fingerprint: None,
+                    delivery_fingerprint: board
+                        .delivery_fingerprint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
                 };
                 let mut project =
                     init_project_from_cloud_clips(proj_name.clone(), clip_inputs, markers, binding)?;
@@ -4697,7 +4723,7 @@ pub async fn cloud_sync_project_episodes(
 ) -> Result<CloudSyncEpisodeOutcome, EditorError> {
     let session_path = cloud_session_path()?;
     let cache_root = editor_data_root()?.join("cloud-cache");
-    cloud_sync_project_episodes_at(
+    cloud_sync_project_episodes_inner(
         &session_path,
         &cache_root,
         project_path,
@@ -4706,11 +4732,36 @@ pub async fn cloud_sync_project_episodes(
         refresh_subtitles,
         proxy_url.as_ref(),
         None,
+        true,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// 后台异步同步专用：不直接覆盖磁盘工程文件，由调用方持状态锁校验活动工程与版本后再原子落盘。
+pub async fn cloud_sync_project_episodes_staged(
+    project_path: &Path,
+    episode_id: Option<i64>,
+    refresh_score_plan: bool,
+    refresh_subtitles: bool,
+    proxy_url: Option<Url>,
+) -> Result<CloudSyncEpisodeOutcome, EditorError> {
+    let session_path = cloud_session_path()?;
+    let cache_root = editor_data_root()?.join("cloud-cache");
+    cloud_sync_project_episodes_inner(
+        &session_path,
+        &cache_root,
+        project_path,
+        episode_id,
+        refresh_score_plan,
+        refresh_subtitles,
+        proxy_url.as_ref(),
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 async fn cloud_sync_project_episodes_at(
     session_path: &Path,
     cache_root: &Path,
@@ -4720,6 +4771,32 @@ async fn cloud_sync_project_episodes_at(
     refresh_subtitles: bool,
     proxy_url: Option<&Url>,
     tools_override: Option<Arc<FfmpegTools>>,
+) -> Result<CloudSyncEpisodeOutcome, EditorError> {
+    cloud_sync_project_episodes_inner(
+        session_path,
+        cache_root,
+        project_path,
+        episode_id,
+        refresh_score_plan,
+        refresh_subtitles,
+        proxy_url,
+        tools_override,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cloud_sync_project_episodes_inner(
+    session_path: &Path,
+    cache_root: &Path,
+    project_path: &Path,
+    episode_id: Option<i64>,
+    refresh_score_plan: bool,
+    refresh_subtitles: bool,
+    proxy_url: Option<&Url>,
+    tools_override: Option<Arc<FfmpegTools>>,
+    persist_to_disk: bool,
 ) -> Result<CloudSyncEpisodeOutcome, EditorError> {
     let session = load_session_from(session_path)
         .ok_or_else(|| EditorError::new("AUTH_REQUIRED", 401, "请先登录慧梦云端账号"))?;
@@ -4767,11 +4844,20 @@ async fn cloud_sync_project_episodes_at(
     let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let noop_progress: Arc<dyn Fn(CloudPullProgress) + Send + Sync> = Arc::new(|_| {});
     let multi_ep = target_pairs.len() > 1;
+    let mut latest_board_fp: Option<String> = None;
 
     for (idx, (ep_id, ep_num)) in target_pairs.iter().enumerate() {
         let bp = format!("/api/v1/drama/episodes/{ep_id}/video-draft-take-board");
         let (_, board) =
             authed_get_json_at::<TakeBoardResponse>(session_path, &bp, proxy_url).await?;
+        if let Some(fp) = board
+            .delivery_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            latest_board_fp = Some(fp.to_string());
+        }
         let resolved = resolve_board_clips(*ep_id, *ep_num, &board, scope, multi_ep);
         let filtered_entries: Vec<ResolvedBoardEntry> = resolved
             .entries
@@ -5086,12 +5172,19 @@ async fn cloud_sync_project_episodes_at(
 
     if let Some(ref mut b) = project.cloud_binding {
         b.pulled_at = now_iso();
+        if !multi_ep {
+            if let Some(fp) = latest_board_fp {
+                b.delivery_fingerprint = Some(fp);
+            }
+        }
     }
     if snapshot_taken {
         project.revision = project.revision.saturating_add(1);
     }
     project.touch();
-    save_project_atomic(project_path, &project)?;
+    if persist_to_disk {
+        save_project_atomic(project_path, &project)?;
+    }
 
     let mut parts: Vec<String> = Vec::new();
     if added_clips > 0 {

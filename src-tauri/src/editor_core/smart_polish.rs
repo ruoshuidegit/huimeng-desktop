@@ -889,7 +889,8 @@ pub fn generate(
     work_dir: &Path,
 ) -> Result<Value, EditorError> {
     strategy.validate()?;
-    let effective = effective_strategy(project, strategy);
+    let chosen = strategy;
+    let effective = effective_strategy(project, chosen);
     let strategy = &effective;
     let key = input_key(project, strategy)?;
     if let Some(hit) = reuse_pending(project, &key) {
@@ -994,6 +995,10 @@ pub fn generate(
             super::speed_apply::plan_intros(&next, &plan, strategy, sightings, &tools)?;
         plan.intro_cards = cards;
         plan.warnings.extend(notes);
+    } else if chosen.auto_intros && super::script_context::current(&next).is_none_or(|ctx| ctx.characters.is_empty()) {
+        plan.warnings.push(
+            "未导入剧本定调与人物表（script_context），本次精剪未自动生成人物出场介绍卡；请先执行剧本定调（script-analyze）后再精剪".into(),
+        );
     } else if strategy.auto_intros
         && next
             .tracks
@@ -1040,8 +1045,17 @@ pub fn generate(
         && plan.intro_cards.is_empty()
         && plan.auto_subtitles.is_empty()
     {
+        next.last_polish_review = Some(super::model::PolishReviewRecord {
+            revision: rev,
+            aggressiveness: strategy.trim_aggressiveness.clone(),
+            no_changes: true,
+            summary: summary.clone(),
+            warnings: plan.warnings.clone(),
+            reviewed_at: super::model::now_iso(),
+        });
         None
     } else {
+        next.last_polish_review = None;
         Some(propose_draft(
             &mut next,
             rev,
@@ -1156,6 +1170,7 @@ mod tests {
             measured_true_peak_dbtp: None,
             protected_ranges_count: 0,
             safe_waste_count: 1,
+            ..Default::default()
         });
         project.findings.push(AuditFinding {
             finding_id: "black".into(),
@@ -1479,6 +1494,7 @@ mod tests {
             measured_true_peak_dbtp: None,
             protected_ranges_count: 0,
             safe_waste_count: 0,
+            ..Default::default()
         });
         p
     }

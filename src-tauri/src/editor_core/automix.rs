@@ -227,6 +227,7 @@ pub fn build_bgm_envelope_curve(
     }
 
     let mut noise_bins: HashMap<u64, f64> = HashMap::new();
+    let mut bin_dbs: Vec<f64> = Vec::new();
     for &(t_bin, db) in background_db {
         if t_bin.saturating_add(250) < clip_start_ms || t_bin > clip_end_abs.saturating_add(250) {
             continue;
@@ -236,7 +237,17 @@ pub fn build_bgm_envelope_curve(
             .entry(bucket)
             .and_modify(|prev| *prev = prev.max(db))
             .or_insert(db);
+        if db > -70.0 {
+            bin_dbs.push(db);
+        }
     }
+    bin_dbs.sort_by(|a, b| a.total_cmp(b));
+    // 估计本段持续环境底噪基线（p25），防止暴雨/引擎等稳态环境声把整段 BGM 永久压死在低音量。
+    let ambient_floor_db = if bin_dbs.len() >= 8 {
+        bin_dbs[bin_dbs.len() / 4].max(-44.0)
+    } else {
+        -44.0
+    };
 
     let times: Vec<u64> = times_set.into_iter().collect();
     let mut values: Vec<f64> = Vec::with_capacity(times.len());
@@ -251,11 +262,13 @@ pub fn build_bgm_envelope_curve(
                 noise_bins.get(&q).copied()
             })
             .fold(-100.0_f64, f64::max);
-        let ambient = ((db + 44.0) / 26.0).clamp(0.0, 1.0);
+        // 仅对显著高出稳态环境底噪（+6 dB 以上）的瞬态动作冲击做温和让位（最高 0.35 权重），
+        // 持续雨声/引擎声本身不触发常态降音量；人声对白仍保持 1.0 完整闪避权重。
+        let foreground_surge = ((db - (ambient_floor_db + 6.0)) / 18.0).clamp(0.0, 1.0);
         let voice = speech_spans
             .iter()
             .any(|&(s, e)| abs_t.saturating_add(160) >= s && abs_t <= e.saturating_add(280));
-        let weight = (0.7 * ambient).max(if voice { 1.0 } else { 0.0 });
+        let weight = (0.35 * foreground_surge).max(if voice { 1.0 } else { 0.0 });
         let target = 10.0_f64.powf(-clean_duck_db * weight / 20.0);
         env = target.min(env + 0.14);
         let mut point = high * env;
@@ -953,6 +966,7 @@ mod tests {
             measured_true_peak_dbtp: None,
             protected_ranges_count: 2,
             safe_waste_count: 0,
+            ..Default::default()
         });
         assert_eq!(dialogue_focus_spans(&proj), vec![(1_000, 3_000), (8_000, 10_000)]);
 

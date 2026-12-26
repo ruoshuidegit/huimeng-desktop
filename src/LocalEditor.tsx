@@ -514,6 +514,7 @@ export interface AudioMixSettings {
   audio_finish_preset?: "off" | "gentle_denoise" | "cinema_vocal" | null;
   dialogue_space_filter?: "off" | "flashback" | "phone" | null;
   ambient_bed_lpf_hz?: number | null;
+  music_density?: "diegetic_only" | "restrained" | "standard" | "dense" | "adaptive" | null;
 }
 
 export interface ProjectFile {
@@ -1067,6 +1068,7 @@ export default function LocalEditor() {
   const [scoreJobs, setScoreJobs] = useState<ScoringJobReceipt[]>([]);
   const [epScoreMaxCues, setEpScoreMaxCues] = useState<number>(8);
   const [epScoreReuseMode, setEpScoreReuseMode] = useState<"reuse_first" | "library_only" | "fresh">("reuse_first");
+  const [epScoreDensity, setEpScoreDensity] = useState<"diegetic_only" | "restrained" | "standard" | "dense" | "adaptive">("standard");
   const [epScorePlan, setEpScorePlan] = useState<{
     batch_id: string;
     provider: string;
@@ -3436,6 +3438,7 @@ export default function LocalEditor() {
     void runAction("匹配剧情配乐", () =>
       invoke<EditorActionResult>("editor_arrange_music", {
         projectId: project.project_id, expectedRevision: project.revision, paths: music.paths,
+        musicDensity: effectiveMix.music_density ?? epScoreDensity,
       }), (res) => {
         setSelection(null);
         applyResult(res, "已根据剧情与人物情绪排布 A3 · ⌘Z 可撤销");
@@ -3563,7 +3566,13 @@ export default function LocalEditor() {
       "规划整集云端配乐",
       () =>
         invoke<EditorActionResult>("editor_score_auto_plan", {
-          params: { max_cues: epScoreMaxCues, target_duration_s: 28, reuse_mode: epScoreReuseMode, persist: true },
+          params: {
+            max_cues: epScoreMaxCues,
+            target_duration_s: 28,
+            reuse_mode: epScoreReuseMode,
+            music_density: effectiveMix.music_density ?? epScoreDensity,
+            persist: true,
+          },
         }),
       (res) => {
         const data = res.data as unknown as typeof epScorePlan;
@@ -4709,6 +4718,22 @@ export default function LocalEditor() {
                       <option value="reuse_first">智能复用</option>
                       <option value="library_only">仅用曲库（0积分）</option>
                       <option value="fresh">全新生成</option>
+                    </select>
+                    <select
+                      aria-label="自动配乐密度"
+                      value={effectiveMix.music_density ?? epScoreDensity}
+                      disabled={Boolean(busyTask)}
+                      onChange={(e) => {
+                        const next = e.target.value as "diegetic_only" | "restrained" | "standard" | "dense" | "adaptive";
+                        setEpScoreDensity(next);
+                        void applyAudioMix({ music_density: next });
+                      }}
+                    >
+                      <option value="standard">标准短剧（60–80%）</option>
+                      <option value="adaptive">AI 自适应</option>
+                      <option value="restrained">克制配乐（30–50%）</option>
+                      <option value="dense">高密度（80–95%）</option>
+                      <option value="diegetic_only">仅剧情内音乐</option>
                     </select>
                   </div>
                   <p className="hm-muted-note">
@@ -7714,7 +7739,7 @@ export default function LocalEditor() {
             </button>
           </div>
           <p className="hm-dialog-desc">
-            外部智能体统一通过 <code>huimeng-cli</code>（唯一 Skill）经本机回环接口与桌面端实时协同，不再写入独立 <code>hm-edit</code> Skill。关闭开关或退出登录会立即吊销本地会话令牌；仅关闭剪辑子窗口不断开联动。
+            外部智能体统一通过 <code>huimeng-cli</code>（唯一 Skill）经本机回环接口与桌面端实时协同，不再写入独立 <code>hm-edit</code> Skill。开启后重启客户端会自动以新临时令牌恢复联动；关闭开关或退出登录会立即吊销本地会话令牌，仅关闭剪辑子窗口不断开联动。
           </p>
 
           <section className="hm-snippet-block">

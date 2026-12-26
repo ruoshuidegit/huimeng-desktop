@@ -228,11 +228,79 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
     let auth = cloud::current_cloud_auth_status_local();
     let site_origin = resolve_bridge_site_origin(&auth);
     server.update_bridge_identity(auth.user.as_ref().map(|u| u.id), site_origin.clone());
+    let restored = try_restore_persisted_bridge(&server, &auth);
     let _ = crate::editor_core::server::write_local_engine_manifest(
         server.is_bridge_enabled(),
         site_origin.as_deref(),
     );
+    if !restored
+        && auth.logged_in
+        && crate::editor_core::server::read_bridge_preference().is_some_and(|p| p.enabled)
+    {
+        let boot_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let proxy = current_proxy_url(&boot_app);
+            if cloud::cloud_refresh_entitlement_lease(proxy).await.is_ok() {
+                sync_bridge_after_lease_refresh(&boot_app);
+            }
+        });
+    }
     Ok(EditorBridgeState { server, preview_audio: Default::default(), export_watch: Default::default() })
+}
+
+/// 异步租约刷新完成后尝试按既有持久化偏好恢复本机联动并同步 `local-engine.json`。
+pub fn sync_bridge_after_lease_refresh(app: &AppHandle) {
+    let Some(bridge) = app.try_state::<EditorBridgeState>() else {
+        return;
+    };
+    let auth = cloud::current_cloud_auth_status_local();
+    let site_origin = resolve_bridge_site_origin(&auth);
+    if auth.logged_in && !bridge.server.is_bridge_enabled() {
+        let _ = try_restore_persisted_bridge(&bridge.server, &auth);
+    }
+    let _ = crate::editor_core::server::write_local_engine_manifest(
+        bridge.server.is_bridge_enabled(),
+        site_origin.as_deref(),
+    );
+}
+
+/// 仅当用户此前已显式开启过本机联动，且当前登录态与权益租约仍有效时，在重启/登录时生成新临时令牌自动恢复联动。
+/// 全新安装或未主动开启时永远保持关闭，严格遵守商业版默认关闭门禁。
+pub fn try_restore_persisted_bridge(
+    server: &LocalServerHandle,
+    auth: &cloud::CloudAuthStatus,
+) -> bool {
+    let Some(pref) = crate::editor_core::server::read_bridge_preference() else {
+        return false;
+    };
+    if !pref.enabled {
+        return false;
+    }
+    let site_origin = resolve_bridge_site_origin(auth).or(pref.site_origin);
+    let mut account_uid = auth.user.as_ref().map(|u| u.id);
+    if cfg!(feature = "commercial-gui") {
+        if !auth.logged_in {
+            return false;
+        }
+        if let (Some(pref_uid), Some(cur_uid)) = (pref.account_uid, account_uid) {
+            if pref_uid != cur_uid {
+                return false;
+            }
+        }
+        if crate::editor_core::entitlement::require_commercial_feature("local_agent_bridge").is_err() {
+            return false;
+        }
+        let Ok(lease) = crate::editor_core::entitlement::load_verified_active_lease() else {
+            return false;
+        };
+        if let Some(cur_uid) = account_uid {
+            if lease.uid != cur_uid {
+                return false;
+            }
+        }
+        account_uid = Some(lease.uid);
+    }
+    server.enable_bridge(account_uid, site_origin).is_ok()
 }
 
 fn list_recent_videos() -> Vec<RecentFileItem> {
@@ -1867,26 +1935,54 @@ pub async fn editor_pick_music_pool(
 #[tauri::command]
 pub async fn editor_music_plan(
     window: WebviewWindow, state: State<'_, EditorBridgeState>, paths: Vec<String>,
+    music_density: Option<String>,
 ) -> Result<Value, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        run_active_rpc(&server, "music.plan", json!({"paths":paths}), false).map(|r|r.data)
+        let mut params = json!({"paths": paths});
+        if let Some(d) = music_density.filter(|s| !s.trim().is_empty()) {
+            params["music_density"] = json!(d);
+        }
+        run_active_rpc(&server, "music.plan", params, false).map(|r| r.data)
     }).await.map_err(|e| format!("配乐分析异常: {e}"))?
 }
 
 #[tauri::command]
 pub async fn editor_arrange_music(
     window: WebviewWindow, state: State<'_, EditorBridgeState>, paths: Vec<String>,
-    project_id: String, expected_revision: u64,
+    project_id: String, expected_revision: u64, music_density: Option<String>,
 ) -> Result<EditorActionResult, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
-        run_active_rpc(&server, "music.arrange", json!({
-            "paths":paths, "project_id":project_id, "expected_revision":expected_revision
-        }), true)
+        let mut params = json!({
+            "paths": paths, "project_id": project_id, "expected_revision": expected_revision
+        });
+        if let Some(d) = music_density.filter(|s| !s.trim().is_empty()) {
+            params["music_density"] = json!(d);
+        }
+        run_active_rpc(&server, "music.arrange", params, true)
     }).await.map_err(|e| format!("配乐铺轨异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_music_audit(
+    window: WebviewWindow, state: State<'_, EditorBridgeState>,
+    video_path: Option<String>, music_density: Option<String>,
+) -> Result<Value, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut params = json!({});
+        if let Some(v) = video_path.filter(|s| !s.trim().is_empty()) {
+            params["video_path"] = json!(v);
+        }
+        if let Some(d) = music_density.filter(|s| !s.trim().is_empty()) {
+            params["music_density"] = json!(d);
+        }
+        run_active_rpc(&server, "music.audit", params, false).map(|r| r.data)
+    }).await.map_err(|e| format!("配乐验收异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2216,9 +2312,11 @@ pub async fn editor_entitlement_refresh(
 ) -> Result<crate::editor_core::entitlement::EntitlementSnapshot, String> {
     require_editor_window(&window)?;
     let proxy = current_proxy_url(&app);
-    cloud::cloud_refresh_entitlement_lease(proxy)
+    let snap = cloud::cloud_refresh_entitlement_lease(proxy)
         .await
-        .map_err(map_editor_err)
+        .map_err(map_editor_err)?;
+    sync_bridge_after_lease_refresh(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -2302,6 +2400,7 @@ pub async fn editor_set_agent_bridge(
     require_editor_window(&window)?;
     if !enabled {
         state.server.disable_bridge();
+        let _ = crate::editor_core::server::write_bridge_preference(false, None, None);
         return Ok(json!({
             "bridge_enabled": false,
             "ipc_port": 0,
@@ -2328,8 +2427,13 @@ pub async fn editor_set_agent_bridge(
     }
     let info = state
         .server
-        .enable_bridge(account_uid, site_origin)
+        .enable_bridge(account_uid, site_origin.clone())
         .map_err(map_editor_err)?;
+    let _ = crate::editor_core::server::write_bridge_preference(
+        true,
+        account_uid,
+        site_origin.as_deref(),
+    );
     Ok(json!({
         "bridge_enabled": true,
         "ipc_port": info.port,
@@ -2575,6 +2679,7 @@ pub async fn editor_cloud_logout(
 ) -> Result<CloudAuthStatus, String> {
     require_editor_window(&window)?;
     state.server.disable_bridge();
+    let _ = crate::editor_core::server::write_bridge_preference(false, None, None);
     let (status, prev_uid, prev_base) = cloud::cloud_logout_with_prev().map_err(map_editor_err)?;
     let handle = app.clone();
     let notify_status = status.clone();

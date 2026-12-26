@@ -30,6 +30,7 @@ pub mod live;
 pub mod mcp;
 pub mod model;
 pub mod music_align;
+pub mod music_audit;
 pub mod post_finish;
 pub mod projects;
 pub mod render;
