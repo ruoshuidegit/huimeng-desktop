@@ -19,10 +19,17 @@ FORBIDDEN_PLAINTEXT_LITERALS = [
     b'"bg_alpha"',
     b'"margin_v_ratio"',
     b'"outline_color"',
+    # score_rules.json 内部明文字段（须经 score_rules.enc 加密嵌入）
+    b'"genre_arrangements"',
+    b'"canonical_mood_role"',
+    b'"music_guardrails"',
     # 已迁往云端的独家导演 Prompt 特征短语（防误合回客户端）
     "武戏回合因果".encode("utf-8"),
     "双向口型核查".encode("utf-8"),
     "反讽、伪装和观众知情差".encode("utf-8"),
+    # score_rules.json 内置配乐乐器文本（须经 score_rules.enc 加密嵌入，防明文表回流）
+    "低笙气柱".encode("utf-8"),
+    "古琴低音区".encode("utf-8"),
     # 反调试与动态注入特征字面量（须经 hm_obf! 混淆）
     b"frida-agent",
     b"frida-gadget",
