@@ -5995,7 +5995,7 @@ mod tests {
         let hits_500 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_500_h = Arc::clone(&hits_500);
         let (base_url, _) = spawn_mock_server(move |req| {
-            if req.target == "/api/v1/auth/refresh" {
+            if req.target == "/api/v1/desktop/auth/refresh" {
                 let body = json!({
                     "access_token": "jwt-fresh",
                     "refresh_token": "ref-fresh",
@@ -6041,9 +6041,9 @@ mod tests {
                     avatar_url: None,
                 },
                 saved_at: now_iso(),
-                device_id: None,
-                device_id_hash: None,
-                device_secret: None,
+                device_id: Some(1),
+                device_id_hash: Some("hash-1".into()),
+                device_secret: Some("sec-1".into()),
             },
         )
         .unwrap();
@@ -6163,8 +6163,11 @@ mod tests {
 
     #[test]
     fn huimeng_json_request_sync_clears_session_on_second_401() {
+        let refresh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_hits_h = Arc::clone(&refresh_hits);
         let (base_url, _) = spawn_mock_server(move |req| {
-            if req.target == "/api/v1/auth/refresh" {
+            if req.target == "/api/v1/desktop/auth/refresh" {
+                refresh_hits_h.fetch_add(1, Ordering::Relaxed);
                 let body = json!({
                     "access_token": "jwt-still-bad",
                     "refresh_token": "ref-2",
@@ -6193,15 +6196,16 @@ mod tests {
                     avatar_url: None,
                 },
                 saved_at: now_iso(),
-                device_id: None,
-                device_id_hash: None,
-                device_secret: None,
+                device_id: Some(1),
+                device_id_hash: Some("hash-1".into()),
+                device_secret: Some("sec-1".into()),
             },
         )
         .unwrap();
         let auth = resolve_huimeng_auth_in(Some(&sess_path), None, None, None);
         let err = huimeng_json_request_sync(&auth, "GET", "/api/v1/protected", None, 10, None)
             .unwrap_err();
+        assert_eq!(refresh_hits.load(Ordering::Relaxed), 1);
         assert_eq!(err.code, "AUTH_EXPIRED");
         assert!(!sess_path.exists());
     }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -444,8 +444,31 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Resul
     Ok(Ok(String::from_utf8_lossy(&buf).into_owned()))
 }
 
+fn graceful_close(stream: &mut TcpStream) {
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut drain = [0u8; 4096];
+    let mut drained = 0usize;
+    // RFC 7230 §6.6 tear-down: half-close write and drain bounded unread bytes so
+    // Windows Winsock does not emit WSAECONNRESET (10054) on closesocket().
+    while drained < 64 * 1024 {
+        match stream.read(&mut drain) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(_) => break,
+        }
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::io::Result<()> {
-    // Accepted sockets on macOS inherit O_NONBLOCK from a non-blocking TcpListener.
+    let res = handle_connection_inner(&mut stream, server);
+    graceful_close(&mut stream);
+    res
+}
+
+fn handle_connection_inner(stream: &mut TcpStream, server: &LocalServerHandle) -> std::io::Result<()> {
+    // Accepted sockets on macOS and Windows inherit non-blocking mode from a non-blocking TcpListener.
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -455,7 +478,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         Ok(line) => line,
         Err(()) => {
             return write_json_response(
-                &mut stream,
+                stream,
                 431,
                 &EditorError::new("HEADER_TOO_LARGE", 431, "请求头过大").to_json_value(),
                 None,
@@ -468,7 +491,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
     let parts: Vec<&str> = request_line.trim_end().split_whitespace().collect();
     if parts.len() < 2 {
         return write_json_response(
-            &mut stream,
+            stream,
             400,
             &json!({"error":{"code":"BAD_REQUEST","status":400,"message":"Bad HTTP request"}}),
             None,
@@ -490,7 +513,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
             Ok(l) => l,
             Err(()) => {
                 return write_json_response(
-                    &mut stream,
+                    stream,
                     431,
                     &EditorError::new("HEADER_TOO_LARGE", 431, "请求头过大").to_json_value(),
                     None,
@@ -504,7 +527,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         total_header_bytes = total_header_bytes.saturating_add(line.len());
         if header_count > MAX_HEADER_LINES || total_header_bytes > MAX_TOTAL_HEADER_BYTES {
             return write_json_response(
-                &mut stream,
+                stream,
                 431,
                 &EditorError::new("HEADER_TOO_LARGE", 431, "请求头过大").to_json_value(),
                 None,
@@ -528,7 +551,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         Some(host) if is_allowed_host(host, server.port) => {}
         _ => {
             return write_json_response(
-                &mut stream,
+                stream,
                 403,
                 &EditorError::new("FORBIDDEN", 403, "非法的本地 Host 请求头").to_json_value(),
                 None,
@@ -540,7 +563,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         Some(origin) if is_allowed_origin(origin) => Some(origin),
         Some(_) => {
             return write_json_response(
-                &mut stream,
+                stream,
                 403,
                 &EditorError::new("FORBIDDEN", 403, "来源未获允许").to_json_value(),
                 None,
@@ -563,7 +586,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
 
     if path == "/health" {
         return write_json_response(
-            &mut stream,
+            stream,
             200,
             &json!({"ok": true, "pid": std::process::id(), "port": server.port}),
             cors_origin,
@@ -573,7 +596,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
     if path == "/media" || path.starts_with("/media/") {
         if http_method != "GET" && http_method != "HEAD" {
             return write_json_response(
-                &mut stream,
+                stream,
                 405,
                 &EditorError::new("METHOD_NOT_ALLOWED", 405, "媒体接口仅支持 GET 或 HEAD 请求")
                     .to_json_value(),
@@ -594,7 +617,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         let bearer_ok = bearer.is_some_and(|t| ct_str_eq(t, server.media_token.as_str()));
         if !query_ok && !bearer_ok {
             return write_json_response(
-                &mut stream,
+                stream,
                 401,
                 &EditorError::new("UNAUTHORIZED", 401, "未授权访问本地媒体").to_json_value(),
                 cors_origin,
@@ -605,14 +628,14 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
             let handle = rest.split('/').next().unwrap_or("");
             let Some(resolved) = server.resolve_media_handle(handle) else {
                 return write_json_response(
-                    &mut stream,
+                    stream,
                     404,
                     &EditorError::not_found("媒体句柄不存在或已失效").to_json_value(),
                     cors_origin,
                 );
             };
             return serve_media_range(
-                &mut stream,
+                stream,
                 &resolved,
                 range_header.as_deref(),
                 head_only,
@@ -622,7 +645,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         }
         if cfg!(feature = "commercial-gui") {
             return write_json_response(
-                &mut stream,
+                stream,
                 400,
                 &EditorError::invalid_input("仅支持受控媒体句柄访问").to_json_value(),
                 cors_origin,
@@ -634,7 +657,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
             .map(|(_, v)| v.to_string())
             .unwrap_or_default();
         return serve_media_range(
-            &mut stream,
+            stream,
             Path::new(&media_raw),
             range_header.as_deref(),
             head_only,
@@ -645,7 +668,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
 
     if !server.rpc_enabled {
         return write_json_response(
-            &mut stream,
+            stream,
             403,
             &EditorError::new("FORBIDDEN", 403, "当前商业桌面版未启用外部 RPC 接口").to_json_value(),
             cors_origin,
@@ -660,7 +683,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         .is_some_and(|t| ct_str_eq(t, server.token.as_str()));
     if !authorized {
         return write_json_response(
-            &mut stream,
+            stream,
             401,
             &EditorError::new("UNAUTHORIZED", 401, "无效的本地会话令牌").to_json_value(),
             cors_origin,
@@ -670,7 +693,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
     if path == "/api/state" && http_method == "GET" {
         let (proj_path, proj) = server.snapshot();
         return write_json_response(
-            &mut stream,
+            stream,
             200,
             &json!({
                 "project_path": proj_path.map(|p| p.display().to_string()),
@@ -683,7 +706,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
     if path == "/api/rpc" && http_method == "POST" {
         if content_length > 8 * 1024 * 1024 {
             return write_json_response(
-                &mut stream,
+                stream,
                 413,
                 &EditorError::invalid_input("请求体过大").to_json_value(),
                 cors_origin,
@@ -695,7 +718,7 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
             Ok(v) => v,
             Err(err) => {
                 return write_json_response(
-                    &mut stream,
+                    stream,
                     400,
                     &EditorError::invalid_input(format!("请求 JSON 无效: {err}")).to_json_value(),
                     cors_origin,
@@ -706,13 +729,13 @@ fn handle_connection(mut stream: TcpStream, server: &LocalServerHandle) -> std::
         let params = &req_json["params"];
 
         match dispatch_live_rpc(server, rpc_method, params) {
-            Ok(val) => return write_json_response(&mut stream, 200, &val, cors_origin),
-            Err(err) => return write_json_response(&mut stream, err.status, &err.to_json_value(), cors_origin),
+            Ok(val) => return write_json_response(stream, 200, &val, cors_origin),
+            Err(err) => return write_json_response(stream, err.status, &err.to_json_value(), cors_origin),
         }
     }
 
     write_json_response(
-        &mut stream,
+        stream,
         404,
         &EditorError::not_found("未找到该本地接口").to_json_value(),
         cors_origin,
