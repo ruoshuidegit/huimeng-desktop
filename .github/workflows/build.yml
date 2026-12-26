@@ -230,6 +230,12 @@ jobs:
               chmod 600 "$TEMP_API_KEY_P8"
             fi
 
+            # 无论是否已导入临时钥匙串，均移除空/原始 APPLE_CERTIFICATE 变量，避免 Tauri CLI 重复或对空串调用 security import。
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+            if [ "$SIGNED_BUILD" != "true" ]; then
+              unset APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8
+            fi
+
             for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
               rm -rf src-tauri/resources/bin
               if [ "$TARGET" = "aarch64-apple-darwin" ]; then
@@ -277,9 +283,6 @@ jobs:
           with open(cfg_path, "w", encoding="utf-8") as fh:
               json.dump({"bundle": bundle}, fh)
           PY
-              if [ "$SIGNED_BUILD" != "true" ]; then
-                unset APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8
-              fi
               npm run tauri build -- --target "$TARGET" \
                 --features "$BUILD_FEATURES" \
                 --config "$OVERRIDE_CFG" \
