@@ -967,6 +967,12 @@ pub struct AudioMixSettings {
     pub bgm_fade_out_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bgm_floor_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_finish_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue_space_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_bed_lpf_hz: Option<u32>,
 }
 
 fn default_music_duck() -> bool { true }
@@ -989,6 +995,9 @@ impl Default for AudioMixSettings {
             bgm_fade_in_ms: None,
             bgm_fade_out_ms: None,
             bgm_floor_db: None,
+            audio_finish_preset: None,
+            dialogue_space_filter: None,
+            ambient_bed_lpf_hz: None,
         }
     }
 }
@@ -1193,6 +1202,10 @@ pub struct RenderReport {
     pub audit_passed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mono_phase_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hf_hiss_p10_dbfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_hiss_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1371,25 +1384,93 @@ impl ProjectFile {
         by_idx.into_iter().collect()
     }
 
+    /// 返回去重跳时插黑产生的时间偏移点列表 `(cut_ms, added_black_ms)`，与渲染/剪映/分轨严格对齐。
+    pub fn time_jump_shifts_ms(&self) -> Vec<(u64, u64)> {
+        let jumps = self.resolved_time_jumps();
+        if jumps.is_empty() {
+            return Vec::new();
+        }
+        let Some(vtrack) = self.primary_video_track() else {
+            return Vec::new();
+        };
+        let fps = if self.fps > 1.0 { self.fps } else { 30.0 };
+        let mut ordered = vtrack.clips.clone();
+        ordered.sort_by_key(|c| c.start_ms);
+        let mut shifts = Vec::new();
+        for (idx, tj) in &jumps {
+            if *idx + 1 >= ordered.len() {
+                continue;
+            }
+            let gap = ordered[*idx + 1]
+                .start_ms
+                .saturating_sub(ordered[*idx].end_ms());
+            if gap < tj.black_duration_ms {
+                let black_frames = ((tj.black_duration_ms as f64) * fps / 1000.0)
+                    .round()
+                    .max(1.0);
+                let add_ms = (black_frames * 1000.0 / fps).round() as u64;
+                shifts.push((ordered[*idx].end_ms(), add_ms));
+            }
+        }
+        shifts
+    }
+
+    pub fn shift_ms_for_time_jumps(&self, ms: u64) -> u64 {
+        let shifts = self.time_jump_shifts_ms();
+        if shifts.is_empty() {
+            return ms;
+        }
+        let mut extra = 0u64;
+        for (cut_ms, add_ms) in shifts {
+            if ms >= cut_ms {
+                extra = extra.saturating_add(add_ms);
+            }
+        }
+        ms.saturating_add(extra)
+    }
+
+    /// 投影区间到插入跳时黑场后的成片时钟；起点 `>=`、终点严格 `>`，跨切点则截断于黑场前。
+    pub fn shift_interval_for_time_jumps(&self, start_ms: u64, end_ms: u64) -> Option<(u64, u64)> {
+        if end_ms <= start_ms {
+            return None;
+        }
+        let shifts = self.time_jump_shifts_ms();
+        if shifts.is_empty() {
+            return Some((start_ms, end_ms));
+        }
+        let s_raw = start_ms;
+        let mut e_raw = end_ms;
+        for &(cut_ms, _) in &shifts {
+            if s_raw < cut_ms && cut_ms < e_raw {
+                e_raw = cut_ms;
+                break;
+            }
+        }
+        if e_raw <= s_raw {
+            return None;
+        }
+        let shift_at = |ms: u64, strict: bool| -> u64 {
+            let mut extra = 0u64;
+            for &(cut_ms, add_ms) in &shifts {
+                if if strict { ms > cut_ms } else { ms >= cut_ms } {
+                    extra = extra.saturating_add(add_ms);
+                }
+            }
+            ms.saturating_add(extra)
+        };
+        let s_out = shift_at(s_raw, false);
+        let e_out = shift_at(e_raw, true);
+        (e_out > s_out).then_some((s_out, e_out))
+    }
+
     pub fn rendered_total_duration_ms(&self) -> u64 {
         let base = self.total_duration_ms();
         let fps = if self.fps > 1.0 { self.fps } else { 30.0 };
-        let jumps = self.resolved_time_jumps();
-        let mut extra_ms = 0u64;
-        if !jumps.is_empty() {
-            if let Some(vtrack) = self.primary_video_track() {
-                let mut ordered = vtrack.clips.clone();
-                ordered.sort_by_key(|c| c.start_ms);
-                for (idx, tj) in &jumps {
-                    let gap = ordered[idx + 1].start_ms.saturating_sub(ordered[*idx].end_ms());
-                    if gap < tj.black_duration_ms {
-                        let black_frames = ((tj.black_duration_ms as f64) * fps / 1000.0).round().max(1.0);
-                        let add_ms = (black_frames * 1000.0 / fps).round() as u64;
-                        extra_ms = extra_ms.saturating_add(add_ms);
-                    }
-                }
-            }
-        }
+        let extra_ms: u64 = self
+            .time_jump_shifts_ms()
+            .into_iter()
+            .map(|(_, add_ms)| add_ms)
+            .fold(0u64, u64::saturating_add);
         let freeze_ms = self
             .ending_preset
             .as_ref()
@@ -2220,6 +2301,9 @@ mod tests {
         assert!(val.get("time_jumps").is_none());
         assert!(val.get("ending_preset").is_none());
         assert!(val["audio_mix"].get("bgm_seamless_non_overlap").is_none());
+        assert!(val["audio_mix"].get("audio_finish_preset").is_none());
+        assert!(val["audio_mix"].get("dialogue_space_filter").is_none());
+        assert!(val["audio_mix"].get("ambient_bed_lpf_hz").is_none());
         assert_eq!(proj.rendered_total_duration_ms(), 2000);
         assert!(proj.planned_picture_spans().is_empty());
 
@@ -2246,5 +2330,54 @@ mod tests {
         assert_eq!(audio_stem_group_for_track("a4"), "ambient");
         assert_eq!(audio_stem_group_for_track("a5"), "sfx");
         assert_eq!(audio_stem_group_for_track("a6"), "sfx");
+    }
+
+    #[test]
+    fn shift_interval_for_time_jumps_truncates_straddling_and_shifts_strictly() {
+        let mut proj = init_project_from_media_list(
+            None,
+            vec![
+                MediaAsset {
+                    media_id: "m1".into(),
+                    path: "/tmp/a.mp4".into(),
+                    duration_ms: 1000,
+                    width: 1280,
+                    height: 720,
+                    fps: 25.0,
+                    has_audio: true,
+                    size_bytes: 1,
+                    sha256_prefix: "a".into(),
+                    preview: None,
+                },
+                MediaAsset {
+                    media_id: "m2".into(),
+                    path: "/tmp/b.mp4".into(),
+                    duration_ms: 1000,
+                    width: 1280,
+                    height: 720,
+                    fps: 25.0,
+                    has_audio: true,
+                    size_bytes: 1,
+                    sha256_prefix: "b".into(),
+                    preview: None,
+                },
+            ],
+        )
+        .unwrap();
+        let c1 = proj.tracks[0].clips[0].clip_id.clone();
+        proj.time_jumps.push(TimeJumpInsert {
+            insert_id: "tj_cut".into(),
+            after_clip_id: c1,
+            mode: "short_black_card".into(),
+            black_duration_ms: 520,
+            card_duration_ms: 1200,
+            time_text: "次日".into(),
+            location_text: String::new(),
+            dedupe_scene_card: true,
+        });
+        assert_eq!(proj.shift_interval_for_time_jumps(0, 1000), Some((0, 1000)));
+        assert_eq!(proj.shift_interval_for_time_jumps(800, 1400), Some((800, 1000)));
+        assert_eq!(proj.shift_interval_for_time_jumps(1000, 1500), Some((1520, 2020)));
+        assert_eq!(proj.shift_interval_for_time_jumps(500, 500), None);
     }
 }

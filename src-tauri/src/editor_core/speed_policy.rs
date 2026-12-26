@@ -32,6 +32,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_conservative() -> String {
+    "conservative".into()
+}
+
+pub fn is_conservative(value: &str) -> bool {
+    value.is_empty() || value == "conservative"
+}
+
 /// 精确覆盖 16:9 及更宽横屏，不误伤 4:3 素材与测试夹具。
 pub fn is_landscape_16_9(width: u32, height: u32) -> bool {
     width > height && height > 0 && (width as f64 / height as f64) >= 1.65
@@ -54,6 +62,11 @@ pub struct SpeedStrategy {
     pub protect_landscape_speed: bool,
     pub protect_manual: bool,
     pub interpolate: bool,
+    #[serde(
+        default = "default_conservative",
+        skip_serializing_if = "is_conservative"
+    )]
+    pub trim_aggressiveness: String,
     pub exclude_clip_ids: Vec<String>,
 }
 
@@ -72,12 +85,17 @@ impl Default for SpeedStrategy {
             protect_landscape_speed: true,
             protect_manual: true,
             interpolate: true,
+            trim_aggressiveness: default_conservative(),
             exclude_clip_ids: Vec::new(),
         }
     }
 }
 
 impl SpeedStrategy {
+    pub fn is_aggressive(&self) -> bool {
+        self.trim_aggressiveness == "aggressive"
+    }
+
     fn policy(&self) -> &str {
         if self.mode == "custom" && self.points.is_empty() {
             &self.preset
@@ -140,6 +158,14 @@ impl SpeedStrategy {
         {
             return Err(EditorError::invalid_input(
                 "人物登场卡最小时长应在 400 至 3000 毫秒之间",
+            ));
+        }
+        if !matches!(
+            self.trim_aggressiveness.as_str(),
+            "conservative" | "aggressive"
+        ) {
+            return Err(EditorError::invalid_input(
+                "请核对拖沓镜头删减程度（conservative / aggressive）",
             ));
         }
         if self.exclude_clip_ids.len() > 200
@@ -271,6 +297,22 @@ static TRANSIT: LazyLock<Regex> = LazyLock::new(|| {
 static IMPACT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"挥拳|出拳|拳头|挥刀|拔剑|出剑|劈砍|碰撞|撞击|命中|打斗|打脸|耳光|巴掌|掌掴|踢[出中飞]|爆炸|落地|扣动扳机").unwrap()
 });
+static KEY_BEAT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"登场|亮相|现身|身份揭晓|逆光出场|英雄时刻|反转|悬念|集尾|钩子|揭晓|真相大白|揭开真相|弹窗|系统|结算|奖励|爆出|标题卡|片尾").unwrap()
+});
+
+pub fn is_aggressive_removable_text(text: &str, emotion: &str) -> bool {
+    !PAUSE.is_match(text)
+        && !PAUSE.is_match(emotion)
+        && !REACTION.is_match(text)
+        && !REACTION.is_match(emotion)
+        && !IMPACT.is_match(text)
+        && !KEY_BEAT.is_match(text)
+}
+
+pub fn is_dragging_text(text: &str) -> bool {
+    TRANSIT.is_match(text) || text.contains("空镜") || text.contains("过场") || text.contains("转场")
+}
 
 fn contains(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
@@ -464,7 +506,13 @@ impl SpeedShot {
             };
         }
         if self.motion.strength < 0.05 && self.anchor().is_none() {
-            return "off";
+            return if strategy.is_aggressive()
+                && matches!(mode, "smart" | "brisk" | "natural" | "action")
+            {
+                "transit"
+            } else {
+                "off"
+            };
         }
         if genre == "suspense" && contains(text, &["线索", "发现", "回头", "转身", "黑影"])
         {
@@ -754,14 +802,16 @@ pub fn plan_speeds_for_frame(
             .target_duration_ms
             .filter(|_| strategy.policy() == "target")
             .map(|ms| duration_ms as i64 - ms as i64);
+        let warning = if strategy.is_aggressive() {
+            "已开启横屏 16:9 原速保护（1.00×），保留原速但激进删减模式仍会删除无对白拖沓镜头；如需调速请关闭「横屏 16:9 保持原速」"
+        } else {
+            "已开启横屏 16:9 原速保护（1.00×），保留原速仅清理废片；如需调速请关闭「横屏 16:9 保持原速」"
+        };
         return Ok(SpeedPlan {
             decisions,
             duration_ms,
             target_error_ms,
-            warnings: vec![
-                "已开启横屏 16:9 原速保护（1.00×），保留原速仅清理废片；如需调速请关闭「横屏 16:9 保持原速」"
-                    .into(),
-            ],
+            warnings: vec![warning.into()],
         });
     }
     plan_speeds(shots, strategy, beats_ms, fps)
@@ -1140,5 +1190,68 @@ mod tests {
         assert_eq!(protected.target_error_ms, Some(400));
         strategy.exclude_clip_ids = vec!["unknown".into()];
         assert!(plan_speeds(&items, &strategy, &[5500], 24.0).is_err());
+    }
+
+    #[test]
+    fn aggressive_trim_serde_defaults_and_policy() {
+        let def = SpeedStrategy::default();
+        assert_eq!(def.trim_aggressiveness, "conservative");
+        let serialized_def = serde_json::to_value(&def).unwrap();
+        assert!(serialized_def.get("trim_aggressiveness").is_none());
+
+        let legacy: SpeedStrategy = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.trim_aggressiveness, "conservative");
+        assert!(!legacy.is_aggressive());
+
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..mode("smart")
+        };
+        assert!(agg.is_aggressive());
+        assert_eq!(
+            serde_json::to_value(&agg).unwrap()["trim_aggressiveness"],
+            "aggressive"
+        );
+        agg.validate().unwrap();
+
+        let mut invalid = agg.clone();
+        invalid.trim_aggressiveness = "extreme".into();
+        assert!(invalid.validate().is_err());
+
+        let mut low = shot("low", "空镜走廊");
+        low.motion = Motion {
+            onset_ms: None,
+            peak_ms: None,
+            end_ms: None,
+            strength: 0.02,
+        };
+        assert_eq!(one(&low, &mode("smart")).preset, "off");
+        for m in ["smart", "brisk", "action"] {
+            let s = SpeedStrategy {
+                trim_aggressiveness: "aggressive".into(),
+                ..mode(m)
+            };
+            assert_eq!(one(&low, &s).preset, "transit");
+        }
+        let nat = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..mode("natural")
+        };
+        assert_eq!(one(&low, &nat).preset, "natural");
+
+        let locked = plan_speeds_for_frame(&[low], &agg, &[], 24.0, 1920, 1080).unwrap();
+        assert!(locked.decisions[0].points.is_empty());
+        assert!(locked
+            .warnings
+            .iter()
+            .any(|w| w.contains("16:9") && w.contains("激进删减")));
+
+        assert!(is_aggressive_removable_text("走廊空镜", "平淡"));
+        assert!(!is_aggressive_removable_text("主角登场", "紧张"));
+        assert!(!is_aggressive_removable_text("回眸落泪", "悲伤"));
+        assert!(!is_aggressive_removable_text("挥拳", "激烈"));
+        assert!(!is_aggressive_removable_text("沉默", "凝重"));
+        assert!(is_dragging_text("走廊空镜"));
+        assert!(is_dragging_text("走路"));
     }
 }

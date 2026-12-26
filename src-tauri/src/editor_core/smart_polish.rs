@@ -7,7 +7,10 @@ use super::ffmpeg::{
 };
 use super::model::{EditOp, EditorError, ProjectFile, TrackClip, MAX_TRACK_CLIPS};
 use super::speed_media::{self, Motion};
-use super::speed_policy::{is_landscape_16_9, plan_speeds_for_frame, SpeedShot, SpeedStrategy};
+use super::speed_policy::{
+    is_aggressive_removable_text, is_conservative, is_dragging_text, is_landscape_16_9,
+    plan_speeds_for_frame, SpeedShot, SpeedStrategy,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -41,6 +44,8 @@ pub struct SmartPlan {
     pub input_key: Option<String>,
     pub story: String,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "is_conservative")]
+    pub trim_aggressiveness: String,
     pub before_ms: u64,
     pub duration_ms: u64,
     pub analysis_input: String,
@@ -67,8 +72,7 @@ type MotionSamples = HashMap<(String, u64, u64), Option<Motion>>;
 
 impl Window {
     fn needs_motion(&self, strategy: &SpeedStrategy) -> bool {
-        strategy.mode != "off"
-            && strategy.intensity > 0
+        (strategy.is_aggressive() || (strategy.mode != "off" && strategy.intensity > 0))
             && !self.protected
             && !self.dubbed
             && !(strategy.protect_dialogue && self.dialogue)
@@ -190,8 +194,102 @@ fn windows(
     Ok(result)
 }
 
-fn safe_removals(project: &ProjectFile, clips: &[Window], review: &Review) -> Vec<Removal> {
-    let mut valid = Vec::new();
+fn safe_removals(
+    project: &ProjectFile,
+    strategy: &SpeedStrategy,
+    clips: &[Window],
+    review: &Review,
+    voices: &[(u64, u64)],
+    motions: &[Option<Motion>],
+) -> (Vec<Removal>, Vec<String>) {
+    if !strategy.is_aggressive() {
+        let mut valid = Vec::new();
+        for &i in &review.remove {
+            let Some(item) = project.findings.get(i) else {
+                continue;
+            };
+            let (a, b) = (item.start_ms, item.end_ms);
+            if !item.safe_to_trim
+                || item.in_speech
+                || b <= a
+                || overlaps_speech(project, a, b)
+                || project
+                    .audio_clips
+                    .iter()
+                    .any(|c| c.track_id != "a3" && overlaps(a, b, c.start_ms, c.end_ms()))
+            {
+                continue;
+            }
+            if clips.iter().zip(&review.shots).any(|(w, o)| {
+                overlaps(a, b, w.start, w.end)
+                    && (w.protected
+                        || w.dialogue
+                        || o.preserve_pause
+                        || (a as i64..b as i64).contains(&o.action_ms))
+            }) {
+                continue;
+            }
+            // 主轨留白不是媒体，跨越空隙的建议只取实际画面交集。
+            valid.extend(
+                clips
+                    .iter()
+                    .filter(|w| overlaps(a, b, w.start, w.end))
+                    .map(|w| (a.max(w.start), b.min(w.end))),
+            );
+        }
+        let merged = merge_intervals(valid);
+        if clips
+            .iter()
+            .all(|w| merged.iter().any(|&(a, b)| a <= w.start && b >= w.end))
+        {
+            return (vec![], vec![]);
+        }
+        let removals = merged
+            .into_iter()
+            .filter(|&(a, b)| {
+                clips.iter().any(|w| overlaps(a, b, w.start, w.end))
+                    && !clips.iter().any(|w| {
+                        (w.start < a && a < w.start + 100) || (b < w.end && b + 100 > w.end)
+                    })
+            })
+            .map(|(start_ms, end_ms)| Removal {
+                start_ms,
+                end_ms,
+                reason: project
+                    .findings
+                    .iter()
+                    .filter(|f| f.safe_to_trim && overlaps(start_ms, end_ms, f.start_ms, f.end_ms))
+                    .map(|f| f.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            })
+            .collect();
+        return (removals, vec![]);
+    }
+
+    let mut candidates: Vec<(u64, u64, String)> = Vec::new();
+    let has_non_bgm = |a: u64, b: u64| {
+        project
+            .audio_clips
+            .iter()
+            .any(|c| c.track_id != "a3" && overlaps(a, b, c.start_ms, c.end_ms()))
+    };
+    let has_overlay = |a: u64, b: u64| {
+        strategy.protect_manual
+            && project
+                .overlays
+                .iter()
+                .any(|o| overlaps(a, b, o.start_ms, o.end_ms))
+    };
+    let has_subtitle = |a: u64, b: u64| {
+        project
+            .subtitles
+            .iter()
+            .any(|s| overlaps(a, b, s.start_ms, s.end_ms))
+    };
+    let has_voice = |a: u64, b: u64| voices.iter().any(|&(va, vb)| overlaps(a, b, va, vb));
+
+    // 1. 已审核废片
     for &i in &review.remove {
         let Some(item) = project.findings.get(i) else {
             continue;
@@ -201,10 +299,7 @@ fn safe_removals(project: &ProjectFile, clips: &[Window], review: &Review) -> Ve
             || item.in_speech
             || b <= a
             || overlaps_speech(project, a, b)
-            || project
-                .audio_clips
-                .iter()
-                .any(|c| c.track_id != "a3" && overlaps(a, b, c.start_ms, c.end_ms()))
+            || has_non_bgm(a, b)
         {
             continue;
         }
@@ -217,41 +312,197 @@ fn safe_removals(project: &ProjectFile, clips: &[Window], review: &Review) -> Ve
         }) {
             continue;
         }
-        // 主轨留白不是媒体，跨越空隙的建议只取实际画面交集。
-        valid.extend(
-            clips
-                .iter()
-                .filter(|w| overlaps(a, b, w.start, w.end))
-                .map(|w| (a.max(w.start), b.min(w.end))),
-        );
+        for w in clips.iter().filter(|w| overlaps(a, b, w.start, w.end)) {
+            candidates.push((a.max(w.start), b.min(w.end), item.message.clone()));
+        }
     }
-    let merged = merge_intervals(valid);
-    if clips
-        .iter()
-        .all(|w| merged.iter().any(|&(a, b)| a <= w.start && b >= w.end))
+
+    // 2. AI 激进删镜建议
+    for agg in &review.aggressive_remove_shots {
+        let (Some(w), Some(o)) = (clips.get(agg.index), review.shots.get(agg.index)) else {
+            continue;
+        };
+        if w.protected
+            || w.dubbed
+            || o.preserve_pause
+            || has_non_bgm(w.start, w.end)
+            || has_overlay(w.start, w.end)
+            || (w.start as i64..w.end as i64).contains(&o.action_ms)
+        {
+            continue;
+        }
+        if strategy.protect_dialogue && (w.dialogue || has_voice(w.start, w.end) || has_subtitle(w.start, w.end)) {
+            continue;
+        }
+        candidates.push((
+            w.start,
+            w.end,
+            format!("激进删镜：{}", agg.reason.trim()),
+        ));
+    }
+
+    // 3. 本地拖沓镜头识别（3A 整镜删除 + 3B 对白首尾深裁）
+    for (idx, w) in clips.iter().enumerate() {
+        let Some(o) = review.shots.get(idx) else {
+            continue;
+        };
+        if w.protected
+            || w.dubbed
+            || o.preserve_pause
+            || has_non_bgm(w.start, w.end)
+            || has_overlay(w.start, w.end)
+        {
+            continue;
+        }
+        let dur = w.end.saturating_sub(w.start);
+        let motion = motions.get(idx).and_then(|m| m.as_ref());
+        let action_in_window = (w.start as i64..w.end as i64).contains(&o.action_ms);
+        let dialogue_hit = w.dialogue || has_voice(w.start, w.end) || has_subtitle(w.start, w.end);
+
+        let is_last_clip = idx + 1 == clips.len();
+
+        // 3A. 低运动无对白拖沓镜头整镜删除（保护最后一镜以防误删集尾标题卡）
+        if !(clips.len() > 1 && is_last_clip)
+            && !(strategy.protect_dialogue && dialogue_hit)
+            && !action_in_window
+            && is_aggressive_removable_text(&o.action, &o.emotion)
+        {
+            if let Some(m) = motion {
+                let static_drag = m.strength < 0.05
+                    && m.peak_ms.is_none()
+                    && (dur >= 1500 || is_dragging_text(&o.action));
+                let slow_drag = m.strength < 0.12
+                    && m.peak_ms.is_none()
+                    && dur >= 2500
+                    && is_dragging_text(&o.action);
+                if static_drag || slow_drag {
+                    candidates.push((
+                        w.start,
+                        w.end,
+                        "激进删镜：低运动无对白拖沓镜头".into(),
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        // 3B. 对白窗口首尾空白深裁
+        let mut speech_spans: Vec<(u64, u64)> = voices
+            .iter()
+            .copied()
+            .chain(project.subtitles.iter().map(|s| (s.start_ms, s.end_ms)))
+            .filter(|&(a, b)| overlaps(a, b, w.start, w.end))
+            .map(|(a, b)| (a.max(w.start), b.min(w.end)))
+            .collect();
+        if !speech_spans.is_empty() && dur >= 1000 {
+            let mut keep_start = speech_spans
+                .iter()
+                .map(|&(a, _)| a)
+                .min()
+                .unwrap()
+                .saturating_sub(150)
+                .max(w.start);
+            let mut keep_end = speech_spans
+                .iter()
+                .map(|&(_, b)| b)
+                .max()
+                .unwrap()
+                .saturating_add(200)
+                .min(w.end);
+            speech_spans.clear();
+            if action_in_window {
+                let act = o.action_ms as u64;
+                keep_start = keep_start.min(act.saturating_sub(100).max(w.start));
+                keep_end = keep_end.max(act.saturating_add(100).min(w.end));
+            }
+            if let Some(m) = motion.filter(|m| m.strength >= 0.25) {
+                let abs = |t: u64| {
+                    (w.start + (t as f64 / w.clip.speed).round() as u64).clamp(w.start, w.end)
+                };
+                if let Some(t) = m.onset_ms.or(m.peak_ms) {
+                    keep_start = keep_start.min(abs(t));
+                }
+                if let Some(t) = m.end_ms.or(m.peak_ms) {
+                    keep_end = keep_end.max(abs(t));
+                }
+            }
+            if keep_start.saturating_sub(w.start) >= 400
+                && !has_voice(w.start, keep_start)
+                && !has_subtitle(w.start, keep_start)
+            {
+                candidates.push((w.start, keep_start, "激进精剪：裁除镜首无声拖沓".into()));
+            }
+            if !is_last_clip
+                && w.end.saturating_sub(keep_end) >= 400
+                && !has_voice(keep_end, w.end)
+                && !has_subtitle(keep_end, w.end)
+            {
+                candidates.push((keep_end, w.end, "激进精剪：裁除镜尾无声拖沓".into()));
+            }
+        }
+    }
+
+    let mut clamped = Vec::new();
+    for (a, b, reason) in candidates {
+        for w in clips.iter().filter(|w| overlaps(a, b, w.start, w.end)) {
+            let ca = a.max(w.start);
+            let cb = b.min(w.end);
+            if cb > ca {
+                clamped.push((ca, cb, reason.clone()));
+            }
+        }
+    }
+    let mut merged = merge_intervals(clamped.iter().map(|&(a, b, _)| (a, b)).collect());
+    merged.retain(|&(a, b)| {
+        clips.iter().any(|w| overlaps(a, b, w.start, w.end))
+            && !clips
+                .iter()
+                .any(|w| (w.start < a && a < w.start + 100) || (b < w.end && b + 100 > w.end))
+    });
+    let mut warnings = Vec::new();
+    if !clips.is_empty()
+        && clips
+            .iter()
+            .all(|w| merged.iter().any(|&(a, b)| a <= w.start && b >= w.end))
     {
-        return vec![];
+        // 至少保留第一个主画面镜头，防止激进删减清空整条时间线。
+        let keep = (clips[0].start, clips[0].end);
+        let mut adjusted = Vec::new();
+        for (a, b) in merged {
+            if !overlaps(a, b, keep.0, keep.1) {
+                adjusted.push((a, b));
+            } else {
+                if a < keep.0 {
+                    adjusted.push((a, keep.0));
+                }
+                if b > keep.1 {
+                    adjusted.push((keep.1, b));
+                }
+            }
+        }
+        merged = adjusted;
+        warnings.push("激进模式已保留至少 1 个主画面镜头".into());
     }
-    merged
+    let removals = merged
         .into_iter()
-        .filter(|&(a, b)| {
-            clips.iter().any(|w| overlaps(a, b, w.start, w.end))
-                && !clips
-                    .iter()
-                    .any(|w| (w.start < a && a < w.start + 100) || (b < w.end && b + 100 > w.end))
+        .map(|(start_ms, end_ms)| {
+            let mut reasons = Vec::new();
+            for (ca, cb, reason) in &clamped {
+                if overlaps(start_ms, end_ms, *ca, *cb)
+                    && !reason.is_empty()
+                    && !reasons.contains(reason)
+                {
+                    reasons.push(reason.clone());
+                }
+            }
+            Removal {
+                start_ms,
+                end_ms,
+                reason: reasons.join("、"),
+            }
         })
-        .map(|(start_ms, end_ms)| Removal {
-            start_ms,
-            end_ms,
-            reason: project
-                .findings
-                .iter()
-                .filter(|f| f.safe_to_trim && overlaps(start_ms, end_ms, f.start_ms, f.end_ms))
-                .map(|f| f.message.clone())
-                .collect::<Vec<_>>()
-                .join("、"),
-        })
-        .collect()
+        .collect();
+    (removals, warnings)
 }
 
 fn kept_windows(windows: &[Window], cuts: &[Removal]) -> Vec<(usize, Window)> {
@@ -365,9 +616,12 @@ fn build_plan(
     windows: &[Window],
     samples: &mut MotionSamples,
     review: Review,
+    voices: &[(u64, u64)],
+    raw_motions: &[Option<Motion>],
     dir: &Path,
 ) -> Result<SmartPlan, EditorError> {
-    let cuts = safe_removals(project, windows, &review);
+    let (cuts, cut_warnings) =
+        safe_removals(project, strategy, windows, &review, voices, raw_motions);
     let parts = kept_windows(windows, &cuts);
     if parts.is_empty() {
         return Err(EditorError::invalid_input(
@@ -379,7 +633,7 @@ fn build_plan(
     let mut shots = Vec::new();
     let mut indices = Vec::new();
     let mut previous = 0;
-    let mut warnings = Vec::new();
+    let mut warnings = cut_warnings;
     for (n, (index, w)) in parts.iter().enumerate() {
         let asset = project.find_media(&w.clip.media_id).unwrap();
         let advice = &review.shots[*index];
@@ -531,10 +785,22 @@ fn build_plan(
     {
         warnings.push("配乐保持原速度和位置，请复核画面结束处的收尾".into());
     }
+    if strategy.is_aggressive() && !cuts.is_empty() {
+        let removed_ms: u64 = cuts
+            .iter()
+            .map(|c| c.end_ms.saturating_sub(c.start_ms))
+            .sum();
+        warnings.push(format!(
+            "激进删减模式：拟裁 {} 处，共 {:.2}s",
+            cuts.len(),
+            removed_ms as f64 / 1000.0
+        ));
+    }
     Ok(SmartPlan {
         input_key: None,
         story: review.story,
         mode: strategy.mode.clone(),
+        trim_aggressiveness: strategy.trim_aggressiveness.clone(),
         analysis_input: "video".into(),
         before_ms: project.total_duration_ms(),
         duration_ms: plan.duration_ms,
@@ -659,11 +925,14 @@ pub fn generate(
             }
         }
     }
+    if !auto_subtitles.is_empty() {
+        next.subtitles = auto_subtitles.clone();
+    }
     let voices = Ducking::analyze(&next, &tools)?;
     let mut spans = voices.spans;
     spans.extend(next.subtitles.iter().map(|s| (s.start_ms, s.end_ms)));
-    spans.extend(auto_subtitles.iter().map(|s| (s.start_ms, s.end_ms)));
-    let shots = windows(&next, strategy, &merge_intervals(spans))?;
+    let merged_voices = merge_intervals(spans);
+    let shots = windows(&next, strategy, &merged_voices)?;
     if shots.is_empty() || shots.len() > MAX_TRACK_CLIPS {
         return Err(EditorError::invalid_input(
             "请将工程分为 1–200 个镜头的段落后再精剪",
@@ -671,6 +940,7 @@ pub fn generate(
     }
     // 在发送分析片前提取动作证据。取材窗口未改变时，决策可直接复用这次测量。
     let mut samples = MotionSamples::new();
+    let mut raw_motions = Vec::with_capacity(shots.len());
     let mut motions = Vec::with_capacity(shots.len());
     for w in &shots {
         let motion = if w.needs_motion(strategy) {
@@ -682,9 +952,10 @@ pub fn generate(
             None
         };
         let abs = |t: u64| w.start + (t as f64 / w.clip.speed).round() as u64;
-        motions.push(motion.map(|m| json!({
+        motions.push(motion.as_ref().map(|m| json!({
             "onset_ms":m.onset_ms.map(abs), "peak_ms":m.peak_ms.map(abs), "end_ms":m.end_ms.map(abs), "strength":m.strength
         })));
+        raw_motions.push(motion);
     }
     let ranges: Vec<_> = shots.iter().map(|w| (w.start, w.end)).collect();
     let protected: Vec<_> = shots
@@ -700,6 +971,7 @@ pub fn generate(
         &motions,
         &strategy.genre,
         &names,
+        &strategy.trim_aggressiveness,
     )?;
     verify_media(&next)?;
     let sightings = std::mem::take(&mut review.appearances)
@@ -713,6 +985,8 @@ pub fn generate(
         &shots,
         &mut samples,
         review,
+        &merged_voices,
+        &raw_motions,
         work_dir,
     )?;
     if !names.is_empty() {
@@ -745,6 +1019,8 @@ pub fn generate(
     }
     if !auto_subtitles.is_empty() {
         changes.push(format!("台词字幕 {} 条", auto_subtitles.len()));
+        // 恢复原空字幕后再校验 input_key 与生成待审草案，避免未确认前污染工程字幕。
+        next.subtitles.clear();
     }
     plan.auto_subtitles = auto_subtitles;
     let summary = if changes.is_empty() {
@@ -1036,6 +1312,7 @@ mod tests {
             story: "人物登场".into(),
             appearances: vec![],
             remove: vec![0],
+            aggressive_remove_shots: vec![],
             shots: vec![Opinion {
                 index: 0,
                 action: "开门".into(),
@@ -1079,15 +1356,33 @@ mod tests {
         let mut cfg = SpeedStrategy::default();
         let w = windows(&p, &cfg, &[]).unwrap();
         let mut r = review();
-        assert_eq!(safe_removals(&p, &w, &r).len(), 1);
+        assert_eq!(safe_removals(&p, &cfg, &w, &r, &[], &[]).0.len(), 1);
         r.shots[0].preserve_pause = true;
-        assert!(safe_removals(&p, &w, &r).is_empty());
+        assert!(safe_removals(&p, &cfg, &w, &r, &[], &[]).0.is_empty());
         r.shots[0].preserve_pause = false;
         r.shots[0].action_ms = 300;
-        assert!(safe_removals(&p, &w, &r).is_empty());
-        assert!(safe_removals(&p, &windows(&p, &cfg, &[(0, 440)]).unwrap(), &review()).is_empty());
+        assert!(safe_removals(&p, &cfg, &w, &r, &[], &[]).0.is_empty());
+        assert!(safe_removals(
+            &p,
+            &cfg,
+            &windows(&p, &cfg, &[(0, 440)]).unwrap(),
+            &review(),
+            &[(0, 440)],
+            &[],
+        )
+        .0
+        .is_empty());
         cfg.exclude_clip_ids.push("clip_1".into());
-        assert!(safe_removals(&p, &windows(&p, &cfg, &[]).unwrap(), &review()).is_empty());
+        assert!(safe_removals(
+            &p,
+            &cfg,
+            &windows(&p, &cfg, &[]).unwrap(),
+            &review(),
+            &[],
+            &[],
+        )
+        .0
+        .is_empty());
         p.tracks[0].locked = true;
         assert!(windows(&p, &cfg, &[]).is_err());
     }
@@ -1112,6 +1407,8 @@ mod tests {
             &w,
             &mut MotionSamples::new(),
             review(),
+            &[],
+            &[],
             dir.path(),
         )
         .unwrap();
@@ -1152,5 +1449,244 @@ mod tests {
         assert!(apply_draft(&mut p, &draft.draft_id, Some(5)).is_err());
         assert_eq!(p.total_duration_ms(), 3000);
         assert_eq!(p.revision, 5);
+    }
+
+    fn multi_clip_project(dir: &Path, durations: &[u64]) -> ProjectFile {
+        let path = dir.join("multi.dat");
+        std::fs::write(&path, b"multi fixture").unwrap();
+        let (size_bytes, sha256_prefix) = compute_sha256_prefix(&path).unwrap();
+        let total: u64 = durations.iter().sum();
+        let assets: Vec<MediaAsset> = (0..durations.len())
+            .map(|i| MediaAsset {
+                media_id: format!("m{i}"),
+                path: path.to_string_lossy().into_owned(),
+                duration_ms: durations[i],
+                width: 160,
+                height: 120,
+                fps: 24.,
+                has_audio: false,
+                size_bytes,
+                sha256_prefix: sha256_prefix.clone(),
+                preview: None,
+            })
+            .collect();
+        let mut p = init_project_from_media_list(None, assets).unwrap();
+        p.last_analysis = Some(AnalysisSummary {
+            analyzed_at: now_iso(),
+            shots: vec![],
+            non_silent_spans: vec![(0, total)],
+            measured_lufs: None,
+            measured_true_peak_dbtp: None,
+            protected_ranges_count: 0,
+            safe_waste_count: 0,
+        });
+        p
+    }
+
+    #[test]
+    fn aggressive_mode_deletes_ai_and_local_dragging_shots_with_protections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = multi_clip_project(dir.path(), &[2000, 2000, 3000, 2000, 2000, 2000]);
+        p.subtitles.push(SubtitleCue {
+            cue_id: "s1".into(),
+            start_ms: 5000,
+            end_ms: 5600,
+            text: "快跑".into(),
+            role: "dialogue".into(),
+            typo_hint: None,
+        });
+        p.overlays.push(OverlayItem {
+            overlay_id: "ov1".into(),
+            slot_type: "label".into(),
+            text: "标题".into(),
+            start_ms: 11200,
+            end_ms: 12000,
+            anchor: NineGridAnchor::UpperLeft,
+            design: None,
+            style_preset: "plain".into(),
+            fg_color: "#ffffff".into(),
+            bg_color: "#000000".into(),
+        });
+        let agg = SpeedStrategy {
+            trim_aggressiveness: "aggressive".into(),
+            ..Default::default()
+        };
+        let voices = vec![(5000, 5600)];
+        let w = windows(&p, &agg, &voices).unwrap();
+        assert_eq!(w.len(), 6);
+        let op = |index, action: &str, preserve_pause, action_ms| Opinion {
+            index,
+            action: action.into(),
+            emotion: "平淡".into(),
+            preserve_pause,
+            reason: "测试".into(),
+            action_ms,
+            preset: "auto".into(),
+        };
+        let rev = Review {
+            story: "测试多镜".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![codex_cut::AggressiveRemoveShot {
+                index: 1,
+                reason: "AI判定拖沓".into(),
+            }],
+            shots: vec![
+                op(0, "走廊空镜", false, -1),
+                op(1, "多余空镜", false, -1),
+                op(2, "主角对白", false, -1),
+                op(3, "情绪留白", true, -1),
+                op(4, "转身动作", false, 9500),
+                op(5, "走廊空镜", false, -1),
+            ],
+        };
+        let static_motion = Some(Motion {
+            onset_ms: None,
+            peak_ms: None,
+            end_ms: None,
+            strength: 0.01,
+        });
+        let motions = vec![
+            static_motion.clone(),
+            static_motion.clone(),
+            static_motion.clone(),
+            static_motion.clone(),
+            static_motion.clone(),
+            static_motion.clone(),
+        ];
+
+        // 保守模式零删除
+        let cons = SpeedStrategy::default();
+        assert!(safe_removals(&p, &cons, &w, &rev, &voices, &motions).0.is_empty());
+
+        // 激进模式：删 0(本地3A)、删 1(AI)、深裁 2 首尾 [4000,4850] 与 [5800,7000]；保护 3(pause)/4(action_ms)/5(overlay)
+        let (cuts, warnings) = safe_removals(&p, &agg, &w, &rev, &voices, &motions);
+        assert!(warnings.is_empty());
+        let spans: Vec<(u64, u64)> = cuts.iter().map(|c| (c.start_ms, c.end_ms)).collect();
+        assert_eq!(spans, vec![(0, 4850), (5800, 7000)]);
+
+        // 验证保守 SmartPlan 序列化省略 trim_aggressiveness，激进版保留
+        let tools = FfmpegTools {
+            ffmpeg_bin: Default::default(),
+            ffprobe_bin: Default::default(),
+            encoder: String::new(),
+        };
+        let cons_plan = build_plan(
+            &mut p.clone(),
+            &tools,
+            &cons,
+            &w,
+            &mut MotionSamples::new(),
+            rev.clone(),
+            &voices,
+            &motions,
+            dir.path(),
+        )
+        .unwrap();
+        assert!(serde_json::to_value(&cons_plan)
+            .unwrap()
+            .get("trim_aggressiveness")
+            .is_none());
+
+        // 16:9 横屏开启原速保护时，effective_strategy 仍保留 aggressive，且 needs_motion 在 mode=off 下仍为 true
+        let mut land = multi_clip_project(dir.path(), &[2000, 2000]);
+        land.width = 1920;
+        land.height = 1080;
+        let eff = effective_strategy(&land, &agg);
+        assert_eq!(eff.mode, "off");
+        assert!(eff.is_aggressive());
+        let lw = windows(&land, &eff, &[]).unwrap();
+        assert!(lw[0].needs_motion(&eff));
+
+        // 全部镜头都为低运动空镜时，至少保留 1 个主画面镜头（且最后一镜受片尾保护不被 3A 删除）
+        let all_drag = Review {
+            story: "全空镜".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            shots: vec![op(0, "空镜", false, -1), op(1, "空镜", false, -1)],
+        };
+        let (guarded_cuts, guarded_warnings) = safe_removals(
+            &land,
+            &eff,
+            &lw,
+            &all_drag,
+            &[],
+            &[static_motion.clone(), static_motion.clone()],
+        );
+        assert_eq!(
+            guarded_cuts
+                .iter()
+                .map(|c| (c.start_ms, c.end_ms))
+                .collect::<Vec<_>>(),
+            vec![(0, 2000)]
+        );
+        assert!(guarded_warnings.is_empty());
+
+        // AI 建议删除全部镜头时仍兜底保留至少 1 镜；弹窗/系统关键词不可被激进删除；最后一镜不做镜尾深裁
+        let all_ai_drag = Review {
+            story: "AI全删".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![
+                codex_cut::AggressiveRemoveShot {
+                    index: 0,
+                    reason: "空镜".into(),
+                },
+                codex_cut::AggressiveRemoveShot {
+                    index: 1,
+                    reason: "空镜".into(),
+                },
+            ],
+            shots: vec![op(0, "空镜", false, -1), op(1, "空镜", false, -1)],
+        };
+        let (ai_cuts, ai_warnings) = safe_removals(
+            &land,
+            &eff,
+            &lw,
+            &all_ai_drag,
+            &[],
+            &[static_motion.clone(), static_motion.clone()],
+        );
+        assert_eq!(
+            ai_cuts
+                .iter()
+                .map(|c| (c.start_ms, c.end_ms))
+                .collect::<Vec<_>>(),
+            vec![(2000, 4000)]
+        );
+        assert!(ai_warnings
+            .iter()
+            .any(|msg| msg.contains("保留至少 1 个主画面镜头")));
+
+        let mut ending = multi_clip_project(dir.path(), &[2000, 3000]);
+        ending.subtitles.push(SubtitleCue {
+            cue_id: "end_sub".into(),
+            start_ms: 2100,
+            end_ms: 2800,
+            text: "尾声".into(),
+            role: "dialogue".into(),
+            typo_hint: None,
+        });
+        let ew = windows(&ending, &agg, &[(2100, 2800)]).unwrap();
+        let end_rev = Review {
+            story: "弹窗与片尾".into(),
+            appearances: vec![],
+            remove: vec![],
+            aggressive_remove_shots: vec![],
+            shots: vec![
+                op(0, "系统奖励弹窗结算", false, -1),
+                op(1, "人物收尾对白", false, -1),
+            ],
+        };
+        let (end_cuts, _) = safe_removals(
+            &ending,
+            &agg,
+            &ew,
+            &end_rev,
+            &[(2100, 2800)],
+            &[static_motion.clone(), static_motion],
+        );
+        assert!(end_cuts.is_empty());
     }
 }

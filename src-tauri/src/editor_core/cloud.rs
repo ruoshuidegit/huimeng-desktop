@@ -1477,11 +1477,24 @@ async fn refresh_session_at(
             .map_err(|_| EditorError::io_error("构造刷新令牌请求失败"))?,
         )
     } else {
-        (
-            format!("{}/api/v1/auth/refresh", current.base_url),
-            serde_json::to_vec(&json!({ "refresh_token": current.refresh_token }))
-                .map_err(|_| EditorError::io_error("构造刷新令牌请求失败"))?,
-        )
+        #[cfg(feature = "commercial-gui")]
+        {
+            clear_session_at(session_path);
+            super::entitlement::clear_signed_lease();
+            return Err(EditorError::new(
+                "AUTH_EXPIRED",
+                401,
+                "登录状态已过期，请重新登录",
+            ));
+        }
+        #[cfg(not(feature = "commercial-gui"))]
+        {
+            (
+                format!("{}/api/v1/auth/refresh", current.base_url),
+                serde_json::to_vec(&json!({ "refresh_token": current.refresh_token }))
+                    .map_err(|_| EditorError::io_error("构造刷新令牌请求失败"))?,
+            )
+        }
     };
     let client = build_http_client(&endpoint, proxy_url, API_TIMEOUT_SECS)?;
     let resp = client
@@ -3385,18 +3398,203 @@ async fn fetch_project_introduced_characters_at(
     resp.introduced_character_names
 }
 
+#[derive(Default)]
+struct EpisodeCompositionSync {
+    score_plan: Option<super::model::ScorePlan>,
+    project_score: Option<super::model::ProjectScore>,
+    cloud_clip_refs: HashMap<String, (Option<String>, Option<String>)>,
+    time_jumps: Vec<super::model::TimeJumpInsert>,
+    ending_preset: Option<super::model::EpisodeEndingPreset>,
+    ending_sfx_url: Option<String>,
+    subtitle_display_replace_preset: Option<String>,
+    subtitle_display_replacements: Option<std::collections::BTreeMap<String, String>>,
+    subtitle_anchor_lock: Option<bool>,
+    bgm_seamless_non_overlap: Option<bool>,
+}
+
+fn remap_time_jumps_to_local(
+    jumps: &[super::model::TimeJumpInsert],
+    cloud_clip_refs: &HashMap<String, (Option<String>, Option<String>)>,
+    project: &ProjectFile,
+    episode_id: Option<i64>,
+) -> Vec<super::model::TimeJumpInsert> {
+    let Some(vt) = project.primary_video_track() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tj in jumps {
+        if vt.clips.iter().any(|c| c.clip_id == tj.after_clip_id) {
+            out.push(tj.clone());
+            continue;
+        }
+        let Some((want_take, want_draft)) = cloud_clip_refs.get(&tj.after_clip_id) else {
+            continue;
+        };
+        let matched = vt.clips.iter().find(|c| {
+            let Some(ref cr) = c.cloud_ref else {
+                return false;
+            };
+            if episode_id.is_some_and(|ep| cr.episode_id != ep) {
+                return false;
+            }
+            if let Some(ref tid) = want_take {
+                if !tid.is_empty() && cr.take_id == *tid {
+                    return true;
+                }
+            }
+            if let Some(ref did) = want_draft {
+                if !did.is_empty() && cr.draft_id == *did {
+                    return true;
+                }
+            }
+            false
+        });
+        if let Some(local_clip) = matched {
+            let mut remapped = tj.clone();
+            remapped.after_clip_id = local_clip.clip_id.clone();
+            out.push(remapped);
+        }
+    }
+    out
+}
+
+fn merge_remapped_time_jumps(
+    target: &mut Vec<super::model::TimeJumpInsert>,
+    incoming: Vec<super::model::TimeJumpInsert>,
+) {
+    for tj in incoming {
+        if !target.iter().any(|prev| prev.insert_id == tj.insert_id) {
+            target.push(tj);
+        }
+    }
+}
+
+async fn download_ending_sfx_to_cache_at(
+    session_path: &Path,
+    cache_root: &Path,
+    project_id: i64,
+    raw_url: &str,
+    proxy_url: Option<&Url>,
+) -> Option<PathBuf> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let ext = Path::new(path_part)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "wav" | "mp3" | "m4a" | "aac" | "ogg" | "flac"))
+        .unwrap_or_else(|| "wav".to_string());
+    let dest = cache_root
+        .join(format!("project-{project_id}"))
+        .join("sfx")
+        .join(format!("ending-{}.{}", &digest[..16], ext));
+    if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Some(dest);
+    }
+    let sess = session_path.to_path_buf();
+    let url_owned = trimmed.to_string();
+    let dest_owned = dest.clone();
+    let proxy_owned = proxy_url.cloned();
+    tokio::task::spawn_blocking(move || {
+        let auth = resolve_huimeng_auth_in(Some(&sess), None, None, None);
+        if !auth.is_authenticated() {
+            return None;
+        }
+        huimeng_download_to_file_sync(
+            &auth,
+            &url_owned,
+            &dest_owned,
+            Some(32 * 1024 * 1024),
+            60,
+            proxy_owned.as_ref(),
+        )
+        .ok()
+        .filter(|&bytes| bytes > 0)
+        .map(|_| dest_owned)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn apply_composition_settings_to_project(
+    project: &mut ProjectFile,
+    sync: &EpisodeCompositionSync,
+    overwrite_existing: bool,
+) -> bool {
+    let mut changed = false;
+    if !sync.time_jumps.is_empty() && (overwrite_existing || project.time_jumps.is_empty()) {
+        if project.time_jumps != sync.time_jumps {
+            project.time_jumps = sync.time_jumps.clone();
+            changed = true;
+        }
+    }
+    if let Some(ref incoming_ep) = sync.ending_preset {
+        if overwrite_existing || project.ending_preset.is_none() {
+            let mut merged = incoming_ep.clone();
+            if merged.ending_sfx_path.is_none() {
+                merged.ending_sfx_path = project
+                    .ending_preset
+                    .as_ref()
+                    .and_then(|prev| prev.ending_sfx_path.clone());
+            }
+            if project.ending_preset.as_ref() != Some(&merged) {
+                project.ending_preset = Some(merged);
+                changed = true;
+            }
+        }
+    }
+    if let Some(ref preset) = sync.subtitle_display_replace_preset {
+        if (overwrite_existing || project.packaging.subtitle_display_replace_preset.is_none())
+            && project.packaging.subtitle_display_replace_preset.as_deref() != Some(preset.as_str())
+        {
+            project.packaging.subtitle_display_replace_preset = Some(preset.clone());
+            changed = true;
+        }
+    }
+    if let Some(ref reps) = sync.subtitle_display_replacements {
+        if (overwrite_existing || project.packaging.subtitle_display_replacements.is_none())
+            && project.packaging.subtitle_display_replacements.as_ref() != Some(reps)
+        {
+            project.packaging.subtitle_display_replacements = Some(reps.clone());
+            changed = true;
+        }
+    }
+    if let Some(lock) = sync.subtitle_anchor_lock {
+        if (overwrite_existing || project.packaging.subtitle_anchor_lock.is_none())
+            && project.packaging.subtitle_anchor_lock != Some(lock)
+        {
+            project.packaging.subtitle_anchor_lock = Some(lock);
+            changed = true;
+        }
+    }
+    if let Some(seamless) = sync.bgm_seamless_non_overlap {
+        if (overwrite_existing || project.audio_mix.bgm_seamless_non_overlap.is_none())
+            && project.audio_mix.bgm_seamless_non_overlap != Some(seamless)
+        {
+            project.audio_mix.bgm_seamless_non_overlap = Some(seamless);
+            changed = true;
+        }
+    }
+    changed
+}
+
 async fn fetch_episode_composition_score_at(
     session_path: &Path,
     project_id: i64,
     episode_id: i64,
     proxy_url: Option<&Url>,
-) -> (Option<super::model::ScorePlan>, Option<super::model::ProjectScore>) {
+) -> EpisodeCompositionSync {
     let list_path = format!(
         "/api/v1/drama/projects/{project_id}/compositions?episode_id={episode_id}&include_detail=true"
     );
     let Ok((_, list_raw)) = authed_get_json_at::<Value>(session_path, &list_path, proxy_url).await
     else {
-        return (None, None);
+        return EpisodeCompositionSync::default();
     };
     let active_detail = list_raw.get("active_detail").filter(|v| v.is_object()).cloned();
     let comp_id = active_detail
@@ -3411,7 +3609,7 @@ async fn fetch_episode_composition_score_at(
         })
         .map(ToString::to_string);
     let Some(comp_id) = comp_id.filter(|s| !s.is_empty()) else {
-        return (None, None);
+        return EpisodeCompositionSync::default();
     };
     let detail = if let Some(d) = active_detail {
         Some(d)
@@ -3429,6 +3627,82 @@ async fn fetch_episode_composition_score_at(
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .filter(|sp: &super::model::ScorePlan| super::model::validate_score_plan(sp).is_ok());
 
+    let mut cloud_clip_refs: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    if let Some(clips) = detail
+        .as_ref()
+        .and_then(|d| d.pointer("/body/tracks/0/clips"))
+        .and_then(Value::as_array)
+    {
+        for clip in clips {
+            if let Some(cid) = clip.get("clip_id").or_else(|| clip.get("id")).and_then(Value::as_str) {
+                let take_id = clip
+                    .get("take_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let draft_id = clip
+                    .get("draft_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                cloud_clip_refs.insert(cid.to_string(), (take_id, draft_id));
+            }
+        }
+    }
+    let time_jumps: Vec<super::model::TimeJumpInsert> = detail
+        .as_ref()
+        .and_then(|d| d.pointer("/body/settings/time_jumps"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let ending_preset_val = detail
+        .as_ref()
+        .and_then(|d| d.pointer("/body/settings/ending_preset"))
+        .filter(|v| v.is_object());
+    let ending_preset: Option<super::model::EpisodeEndingPreset> = ending_preset_val
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let ending_sfx_url: Option<String> = ending_preset_val
+        .and_then(|v| v.get("ending_sfx_resource_id"))
+        .and_then(Value::as_i64)
+        .and_then(|rid| {
+            let key = format!("resource:{rid}");
+            detail.as_ref().and_then(|d| {
+                d.get("resolved_resources")
+                    .and_then(|m| m.get(&key))
+                    .and_then(|entry| {
+                        entry
+                            .get("download_url")
+                            .and_then(Value::as_str)
+                            .or_else(|| entry.get("playback_url").and_then(Value::as_str))
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+        });
+    let subtitle_display_replace_preset: Option<String> = detail
+        .as_ref()
+        .and_then(|d| d.pointer("/body/settings/packaging/subtitle_display_replace_preset"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "none" | "short_drama_cn"))
+        .map(ToString::to_string);
+    let subtitle_display_replacements: Option<std::collections::BTreeMap<String, String>> = detail
+        .as_ref()
+        .and_then(|d| d.pointer("/body/settings/packaging/subtitle_display_replacements"))
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let subtitle_anchor_lock: Option<bool> = detail
+        .as_ref()
+        .and_then(|d| d.pointer("/body/settings/packaging/subtitle_anchor_lock"))
+        .and_then(Value::as_bool);
+    let bgm_seamless_non_overlap: Option<bool> = detail
+        .as_ref()
+        .and_then(|d| d.pointer("/body/settings/audio_mix/bgm_seamless_non_overlap"))
+        .and_then(Value::as_bool);
+
     let analysis_path = format!("/api/v1/drama/compositions/{comp_id}/score-analysis");
     let analysis_raw = authed_get_json_at::<Value>(session_path, &analysis_path, proxy_url)
         .await
@@ -3445,7 +3719,18 @@ async fn fetch_episode_composition_score_at(
             score_plan = score_plan_from_analysis_cues(cues_val);
         }
     }
-    (score_plan, project_score)
+    EpisodeCompositionSync {
+        score_plan,
+        project_score,
+        cloud_clip_refs,
+        time_jumps,
+        ending_preset,
+        ending_sfx_url,
+        subtitle_display_replace_preset,
+        subtitle_display_replacements,
+        subtitle_anchor_lock,
+        bgm_seamless_non_overlap,
+    }
 }
 
 pub async fn cloud_pull_episodes(
@@ -3705,10 +3990,42 @@ async fn cloud_pull_episodes_at(
                     }
                 }
             }
+            let mut merged_sync = EpisodeCompositionSync::default();
             for ep in &included_episodes {
-                let (maybe_plan, maybe_ps) =
+                let comp_sync =
                     fetch_episode_composition_score_at(session_path, req.project_id, ep.id, proxy_url)
                         .await;
+                let maybe_plan = comp_sync.score_plan.clone();
+                let maybe_ps = comp_sync.project_score.clone();
+                let remapped = remap_time_jumps_to_local(
+                    &comp_sync.time_jumps,
+                    &comp_sync.cloud_clip_refs,
+                    &project,
+                    Some(ep.id),
+                );
+                merge_remapped_time_jumps(&mut merged_sync.time_jumps, remapped);
+                if let Some(ref ep_preset) = comp_sync.ending_preset {
+                    if ep_preset.enabled || merged_sync.ending_preset.is_none() {
+                        merged_sync.ending_preset = Some(ep_preset.clone());
+                        if comp_sync.ending_sfx_url.is_some() {
+                            merged_sync.ending_sfx_url = comp_sync.ending_sfx_url.clone();
+                        }
+                    }
+                }
+                if merged_sync.subtitle_display_replace_preset.is_none() {
+                    merged_sync.subtitle_display_replace_preset =
+                        comp_sync.subtitle_display_replace_preset.clone();
+                }
+                if merged_sync.subtitle_display_replacements.is_none() {
+                    merged_sync.subtitle_display_replacements =
+                        comp_sync.subtitle_display_replacements.clone();
+                }
+                if merged_sync.subtitle_anchor_lock.is_none() {
+                    merged_sync.subtitle_anchor_lock = comp_sync.subtitle_anchor_lock;
+                }
+                if merged_sync.bgm_seamless_non_overlap.is_none() {
+                    merged_sync.bgm_seamless_non_overlap = comp_sync.bgm_seamless_non_overlap;
+                }
                 if first_project_score.is_none() {
                     first_project_score = maybe_ps;
                 }
@@ -3731,6 +4048,24 @@ async fn cloud_pull_episodes_at(
                     }
                 }
             }
+            if merged_sync.ending_preset.as_ref().is_some_and(|e| e.enabled && e.ending_sfx_path.is_none()) {
+                if let Some(ref sfx_url) = merged_sync.ending_sfx_url {
+                    if let Some(path) = download_ending_sfx_to_cache_at(
+                        session_path,
+                        cache_root,
+                        req.project_id,
+                        sfx_url,
+                        proxy_url,
+                    )
+                    .await
+                    {
+                        if let Some(ref mut ep_preset) = merged_sync.ending_preset {
+                            ep_preset.ending_sfx_path = Some(dunce::simplified(&path).display().to_string());
+                        }
+                    }
+                }
+            }
+            apply_composition_settings_to_project(&mut project, &merged_sync, false);
             if !merged_cues.is_empty() {
                 merged_cues.sort_by_key(|c| (c.start_ms, c.end_ms));
                 let mut merged_plan = super::model::ScorePlan {
@@ -3949,9 +4284,35 @@ async fn cloud_pull_episodes_at(
                     .await
                     .map_err(|e| EditorError::io_error(format!("生成云端台词字幕异常: {e}")))?;
                 }
-                let (maybe_score_plan, maybe_project_score) =
+                let mut comp_sync =
                     fetch_episode_composition_score_at(session_path, req.project_id, ep.id, proxy_url)
                         .await;
+                let maybe_score_plan = comp_sync.score_plan.clone();
+                let maybe_project_score = comp_sync.project_score.clone();
+                comp_sync.time_jumps = remap_time_jumps_to_local(
+                    &comp_sync.time_jumps,
+                    &comp_sync.cloud_clip_refs,
+                    &project,
+                    Some(ep.id),
+                );
+                if comp_sync.ending_preset.as_ref().is_some_and(|e| e.enabled && e.ending_sfx_path.is_none()) {
+                    if let Some(ref sfx_url) = comp_sync.ending_sfx_url {
+                        if let Some(path) = download_ending_sfx_to_cache_at(
+                            session_path,
+                            cache_root,
+                            req.project_id,
+                            sfx_url,
+                            proxy_url,
+                        )
+                        .await
+                        {
+                            if let Some(ref mut ep_preset) = comp_sync.ending_preset {
+                                ep_preset.ending_sfx_path = Some(dunce::simplified(&path).display().to_string());
+                            }
+                        }
+                    }
+                }
+                apply_composition_settings_to_project(&mut project, &comp_sync, true);
                 if let Some(mut sp) = maybe_score_plan {
                     let total_dur = project.total_duration_ms();
                     sp.source_key = super::model::compute_score_source_key(&project);
@@ -4573,6 +4934,7 @@ async fn cloud_sync_project_episodes_at(
 
     let mut updated_score_plan = false;
     let mut updated_project_score = false;
+    let mut updated_composition_settings = false;
     if refresh_score_plan || project.score_plan.is_none() {
         let total_dur = project.total_duration_ms();
         let mut merged_cues: Vec<super::model::ScoreCue> = Vec::new();
@@ -4592,10 +4954,42 @@ async fn cloud_sync_project_episodes_at(
                 }
             }
         }
+        let mut merged_sync = EpisodeCompositionSync::default();
         for (ep_id, _) in &target_pairs {
-            let (maybe_plan, maybe_ps) =
+            let comp_sync =
                 fetch_episode_composition_score_at(session_path, binding.project_id, *ep_id, proxy_url)
                     .await;
+            let maybe_plan = comp_sync.score_plan.clone();
+            let maybe_ps = comp_sync.project_score.clone();
+            let remapped = remap_time_jumps_to_local(
+                &comp_sync.time_jumps,
+                &comp_sync.cloud_clip_refs,
+                &project,
+                Some(*ep_id),
+            );
+            merge_remapped_time_jumps(&mut merged_sync.time_jumps, remapped);
+            if let Some(ref ep_preset) = comp_sync.ending_preset {
+                if ep_preset.enabled || merged_sync.ending_preset.is_none() {
+                    merged_sync.ending_preset = Some(ep_preset.clone());
+                    if comp_sync.ending_sfx_url.is_some() {
+                        merged_sync.ending_sfx_url = comp_sync.ending_sfx_url.clone();
+                    }
+                }
+            }
+            if merged_sync.subtitle_display_replace_preset.is_none() {
+                merged_sync.subtitle_display_replace_preset =
+                    comp_sync.subtitle_display_replace_preset.clone();
+            }
+            if merged_sync.subtitle_display_replacements.is_none() {
+                merged_sync.subtitle_display_replacements =
+                    comp_sync.subtitle_display_replacements.clone();
+            }
+            if merged_sync.subtitle_anchor_lock.is_none() {
+                merged_sync.subtitle_anchor_lock = comp_sync.subtitle_anchor_lock;
+            }
+            if merged_sync.bgm_seamless_non_overlap.is_none() {
+                merged_sync.bgm_seamless_non_overlap = comp_sync.bgm_seamless_non_overlap;
+            }
             if incoming_ps.is_none() {
                 incoming_ps = maybe_ps;
             }
@@ -4620,6 +5014,42 @@ async fn cloud_sync_project_episodes_at(
                     }
                 }
             }
+        }
+        let has_local_ending_sfx = project
+            .ending_preset
+            .as_ref()
+            .and_then(|e| e.ending_sfx_path.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_local_ending_sfx
+            && merged_sync
+                .ending_preset
+                .as_ref()
+                .is_some_and(|e| e.enabled && e.ending_sfx_path.is_none())
+        {
+            if let Some(ref sfx_url) = merged_sync.ending_sfx_url {
+                if let Some(path) = download_ending_sfx_to_cache_at(
+                    session_path,
+                    cache_root,
+                    binding.project_id,
+                    sfx_url,
+                    proxy_url,
+                )
+                .await
+                {
+                    if let Some(ref mut ep_preset) = merged_sync.ending_preset {
+                        ep_preset.ending_sfx_path = Some(dunce::simplified(&path).display().to_string());
+                    }
+                }
+            }
+        }
+        let settings_changed = {
+            let mut probe = project.clone();
+            apply_composition_settings_to_project(&mut probe, &merged_sync, refresh_score_plan)
+        };
+        if settings_changed {
+            ensure_snapshot(&mut project, &mut snapshot_taken);
+            apply_composition_settings_to_project(&mut project, &merged_sync, refresh_score_plan);
+            updated_composition_settings = true;
         }
         if !merged_cues.is_empty() {
             merged_cues.sort_by_key(|c| (c.start_ms, c.end_ms));
@@ -4670,6 +5100,9 @@ async fn cloud_sync_project_episodes_at(
     }
     if updated_project_score {
         parts.push("已更新全剧定调".to_string());
+    }
+    if updated_composition_settings {
+        parts.push("已同步剪辑结构与封装参数".to_string());
     }
     if updated_subtitles {
         parts.push("已刷新台词字幕".to_string());
@@ -5912,19 +6345,19 @@ mod tests {
         )
         .unwrap();
 
-        let (mut sp, ps) = fetch_episode_composition_score_at(&sess_path, 9, 101, None).await;
-        let plan = sp.as_mut().expect("score plan should load");
+        let mut sync_hit = fetch_episode_composition_score_at(&sess_path, 9, 101, None).await;
+        let plan = sync_hit.score_plan.as_mut().expect("score plan should load");
         assert!(clamp_score_plan_to_duration(plan, 20_000));
         assert_eq!(plan.cues.len(), 2);
         assert_eq!(plan.cues[1].end_ms, 20_000);
         assert_eq!(plan.cues[1].locked, true);
-        let profile = ps.expect("project score should load").profile.unwrap();
+        let profile = sync_hit.project_score.expect("project score should load").profile.unwrap();
         assert_eq!(profile.era, "古代北境");
 
-        // 404 on unknown episode degrades silently to (None, None).
-        let (miss_sp, miss_ps) = fetch_episode_composition_score_at(&sess_path, 9, 999, None).await;
-        assert!(miss_sp.is_none());
-        assert!(miss_ps.is_none());
+        // 404 on unknown episode degrades silently to empty sync struct.
+        let miss = fetch_episode_composition_score_at(&sess_path, 9, 999, None).await;
+        assert!(miss.score_plan.is_none());
+        assert!(miss.project_score.is_none());
     }
 
     #[tokio::test]
@@ -6586,5 +7019,351 @@ mod tests {
         let marker = load_sso_logout_marker_at(&sess_path).unwrap();
         assert_eq!(marker.logged_out_user_id, 7);
         assert!(marker.logged_out_at_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_pulls_structure_packaging_settings_preserves_sfx_and_snapshots() {
+        let (base_url, _) = spawn_mock_server(|req| {
+            if req.target.starts_with("/api/v1/drama/projects/9/compositions?") {
+                let body = json!({
+                    "items": [{"id": "comp-9"}],
+                    "active_detail": {
+                        "id": "comp-9",
+                        "body": {
+                            "settings": {
+                                "time_jumps": [{
+                                    "insert_id": "tj-cloud",
+                                    "after_clip_id": "c1",
+                                    "mode": "short_black_card",
+                                    "black_duration_ms": 500,
+                                    "card_duration_ms": 1800,
+                                    "time_text": "三日后",
+                                    "location_text": "旧码头",
+                                    "dedupe_scene_card": true
+                                }],
+                                "ending_preset": {
+                                    "enabled": true,
+                                    "flash_duration_ms": 467,
+                                    "flash_color": "#FFF4DC",
+                                    "flash_peak_opacity": 0.85,
+                                    "freeze_duration_ms": 800,
+                                    "ending_sfx_resource_id": 77,
+                                    "ending_sfx_offset_ms": -244,
+                                    "ending_sfx_fade_out_ms": 238,
+                                    "ending_sfx_gain_db": -1.5
+                                },
+                                "packaging": {
+                                    "subtitle_display_replace_preset": "short_drama_cn",
+                                    "subtitle_display_replacements": {"死": "亖"},
+                                    "subtitle_anchor_lock": true
+                                },
+                                "audio_mix": {
+                                    "bgm_seamless_non_overlap": true
+                                }
+                            }
+                        }
+                    }
+                })
+                .to_string()
+                .into_bytes();
+                return (200, "application/json", vec![], body);
+            }
+            if req.target == "/api/v1/drama/compositions/comp-9/score-analysis" {
+                return (200, "application/json", vec![], b"{}".to_vec());
+            }
+            if req.target.contains("/video-draft-take-board") {
+                return (
+                    200,
+                    "application/json",
+                    vec![],
+                    r#"{"project_id":9,"episode_id":101,"episode_number":1,"episode_title":"第1集","drafts":[]}"#.as_bytes().to_vec(),
+                );
+            }
+            (404, "application/json", vec![], b"{}".to_vec())
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let sess_path = cloud_session_path_in(tmp.path());
+        save_session_atomic(
+            &sess_path,
+            &CloudSession {
+                base_url: base_url.clone(),
+                access_token: "jwt_sync".into(),
+                refresh_token: "ref_sync".into(),
+                user: CloudUser {
+                    id: 7,
+                    username: "ruoshui".into(),
+                    email: "r@example.com".into(),
+                    full_name: None,
+                    avatar_url: None,
+                },
+                saved_at: now_iso(),
+                device_id: None,
+                device_id_hash: None,
+                device_secret: None,
+            },
+        )
+        .unwrap();
+
+        let mut proj = crate::editor_core::model::init_project_from_media_list(
+            Some("sync-test".into()),
+            vec![crate::editor_core::model::MediaAsset {
+                media_id: "m1".into(),
+                path: "/tmp/dummy.mp4".into(),
+                duration_ms: 2000,
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+                has_audio: true,
+                size_bytes: 100,
+                sha256_prefix: "m1".into(),
+                preview: None,
+            }],
+        )
+        .unwrap();
+        proj.tracks[0].clips[0].clip_id = "c1".into();
+        proj.ending_preset = Some(crate::editor_core::model::EpisodeEndingPreset {
+            enabled: false,
+            ending_sfx_path: Some("/local/sfx/ending.wav".into()),
+            ..Default::default()
+        });
+        proj.cloud_binding = Some(CloudBinding {
+            base_url: base_url.clone(),
+            project_id: 9,
+            project_title: "测试剧".into(),
+            episode_ids: vec![101],
+            episode_numbers: vec![1],
+            clip_scope: "selected".into(),
+            pulled_at: now_iso(),
+        });
+        let proj_path = tmp.path().join("project.hmproj.json");
+        save_project_atomic(&proj_path, &proj).unwrap();
+
+        let out = cloud_sync_project_episodes_at(
+            &sess_path,
+            &tmp.path().join("cache"),
+            &proj_path,
+            None,
+            true,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.project.revision, proj.revision + 1);
+        assert_eq!(out.project.undo_stack.len(), 1);
+        assert_eq!(out.project.time_jumps.len(), 1);
+        assert_eq!(out.project.time_jumps[0].insert_id, "tj-cloud");
+        let ep = out.project.ending_preset.as_ref().unwrap();
+        assert!(ep.enabled);
+        assert_eq!(ep.ending_sfx_path.as_deref(), Some("/local/sfx/ending.wav"));
+        assert_eq!(out.project.packaging.subtitle_display_replace_preset.as_deref(), Some("short_drama_cn"));
+        assert_eq!(
+            out.project.packaging.subtitle_display_replacements.as_ref().and_then(|m| m.get("死")).map(String::as_str),
+            Some("亖")
+        );
+        assert_eq!(out.project.packaging.subtitle_anchor_lock, Some(true));
+        assert_eq!(out.project.audio_mix.bgm_seamless_non_overlap, Some(true));
+        assert!(out.message.contains("已同步剪辑结构与封装参数"));
+    }
+
+    #[test]
+    fn remap_and_merge_time_jumps_matches_take_and_draft_and_dedupes() {
+        let mut proj = crate::editor_core::model::init_project_from_media_list(
+            Some("remap".into()),
+            vec![
+                crate::editor_core::model::MediaAsset {
+                    media_id: "m1".into(),
+                    path: "/tmp/a.mp4".into(),
+                    duration_ms: 1000,
+                    width: 1280,
+                    height: 720,
+                    fps: 30.0,
+                    has_audio: true,
+                    size_bytes: 1,
+                    sha256_prefix: "a".into(),
+                    preview: None,
+                },
+                crate::editor_core::model::MediaAsset {
+                    media_id: "m2".into(),
+                    path: "/tmp/b.mp4".into(),
+                    duration_ms: 1000,
+                    width: 1280,
+                    height: 720,
+                    fps: 30.0,
+                    has_audio: true,
+                    size_bytes: 1,
+                    sha256_prefix: "b".into(),
+                    preview: None,
+                },
+            ],
+        )
+        .unwrap();
+        proj.tracks[0].clips[0].cloud_ref = Some(crate::editor_core::model::CloudClipRef {
+            episode_id: 101,
+            episode_number: 1,
+            draft_id: "d1".into(),
+            take_id: "t1".into(),
+            media_id: None,
+            scene_position: 1,
+            position: 1,
+            sha256: None,
+        });
+        let local_id = proj.tracks[0].clips[0].clip_id.clone();
+        let mut refs = HashMap::new();
+        refs.insert("cloud-c1".into(), (Some("t1".into()), Some("d1".into())));
+        let incoming = vec![
+            crate::editor_core::model::TimeJumpInsert {
+                insert_id: "tj1".into(),
+                after_clip_id: "cloud-c1".into(),
+                mode: "short_black_card".into(),
+                black_duration_ms: 500,
+                card_duration_ms: 1200,
+                time_text: "次日".into(),
+                location_text: String::new(),
+                dedupe_scene_card: true,
+            },
+            crate::editor_core::model::TimeJumpInsert {
+                insert_id: "tj-dangling".into(),
+                after_clip_id: "missing".into(),
+                mode: "short_black_card".into(),
+                black_duration_ms: 500,
+                card_duration_ms: 1200,
+                time_text: "三日后".into(),
+                location_text: String::new(),
+                dedupe_scene_card: true,
+            },
+        ];
+        let remapped = remap_time_jumps_to_local(&incoming, &refs, &proj, Some(101));
+        assert_eq!(remapped.len(), 1);
+        assert_eq!(remapped[0].after_clip_id, local_id);
+        let mut merged = Vec::new();
+        merge_remapped_time_jumps(&mut merged, remapped.clone());
+        merge_remapped_time_jumps(&mut merged, remapped);
+        assert_eq!(merged.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_episode_composition_parses_clip_id_and_resolved_ending_sfx() {
+        let (base_url, _) = spawn_mock_server(|req| {
+            if req.target.starts_with("/api/v1/drama/projects/9/compositions?") {
+                let body = json!({
+                    "items": [{"id": "comp-clip-id"}],
+                    "active_detail": {
+                        "id": "comp-clip-id",
+                        "body": {
+                            "tracks": [{
+                                "track_id": "video-main",
+                                "kind": "video",
+                                "clips": [{
+                                    "clip_id": "clip_real_abc",
+                                    "source_type": "take",
+                                    "take_id": "take-real-1",
+                                    "draft_id": "draft-real-1"
+                                }]
+                            }],
+                            "settings": {
+                                "time_jumps": [{
+                                    "insert_id": "tj-real",
+                                    "after_clip_id": "clip_real_abc",
+                                    "mode": "short_black_card",
+                                    "black_duration_ms": 500,
+                                    "card_duration_ms": 1500,
+                                    "time_text": "三日后",
+                                    "location_text": "旧码头",
+                                    "dedupe_scene_card": true
+                                }],
+                                "ending_preset": {
+                                    "enabled": true,
+                                    "ending_sfx_resource_id": 88
+                                }
+                            }
+                        },
+                        "resolved_resources": {
+                            "resource:88": {
+                                "available": true,
+                                "download_url": "https://cdn.example.com/sfx/ending.wav"
+                            }
+                        }
+                    }
+                })
+                .to_string()
+                .into_bytes();
+                return (200, "application/json", vec![], body);
+            }
+            if req.target.ends_with("/score-analysis") {
+                return (200, "application/json", vec![], b"{}".to_vec());
+            }
+            (404, "application/json", vec![], b"{}".to_vec())
+        });
+        let tmp = TempDir::new().unwrap();
+        let sess_path = cloud_session_path_in(tmp.path());
+        save_session_atomic(
+            &sess_path,
+            &CloudSession {
+                base_url,
+                access_token: "jwt_clip_id".into(),
+                refresh_token: "ref_clip_id".into(),
+                user: CloudUser {
+                    id: 4,
+                    username: "ruoshui".into(),
+                    email: "r@example.com".into(),
+                    full_name: None,
+                    avatar_url: None,
+                },
+                saved_at: now_iso(),
+                device_id: None,
+                device_id_hash: None,
+                device_secret: None,
+            },
+        )
+        .unwrap();
+
+        let sync = fetch_episode_composition_score_at(&sess_path, 9, 101, None).await;
+        assert_eq!(
+            sync.cloud_clip_refs.get("clip_real_abc"),
+            Some(&(Some("take-real-1".into()), Some("draft-real-1".into())))
+        );
+        assert_eq!(
+            sync.ending_sfx_url.as_deref(),
+            Some("https://cdn.example.com/sfx/ending.wav")
+        );
+
+        let mut proj = crate::editor_core::model::init_project_from_media_list(
+            Some("clip-id-map".into()),
+            vec![crate::editor_core::model::MediaAsset {
+                media_id: "m1".into(),
+                path: "/tmp/a.mp4".into(),
+                duration_ms: 1000,
+                width: 720,
+                height: 1280,
+                fps: 25.0,
+                has_audio: true,
+                size_bytes: 1,
+                sha256_prefix: "a".into(),
+                preview: None,
+            }],
+        )
+        .unwrap();
+        proj.tracks[0].clips[0].cloud_ref = Some(crate::editor_core::model::CloudClipRef {
+            episode_id: 101,
+            episode_number: 1,
+            draft_id: "draft-real-1".into(),
+            take_id: "take-real-1".into(),
+            media_id: None,
+            scene_position: 1,
+            position: 1,
+            sha256: None,
+        });
+        let local_id = proj.tracks[0].clips[0].clip_id.clone();
+        let remapped = remap_time_jumps_to_local(
+            &sync.time_jumps,
+            &sync.cloud_clip_refs,
+            &proj,
+            Some(101),
+        );
+        assert_eq!(remapped.len(), 1);
+        assert_eq!(remapped[0].after_clip_id, local_id);
     }
 }

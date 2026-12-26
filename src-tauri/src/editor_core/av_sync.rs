@@ -313,6 +313,17 @@ pub(super) fn snapshot(project: &ProjectFile) -> Result<BTreeMap<PathBuf, Stamp>
         let path = PathBuf::from(&audio.path);
         result.insert(path.clone(), stamp(&path)?);
     }
+    if let Some(sfx_raw) = project
+        .ending_preset
+        .as_ref()
+        .filter(|e| e.enabled)
+        .and_then(|e| e.ending_sfx_path.as_deref())
+    {
+        let sfx_path = PathBuf::from(sfx_raw);
+        if sfx_path.is_file() {
+            result.insert(sfx_path.clone(), stamp(&sfx_path)?);
+        }
+    }
     Ok(result)
 }
 
@@ -459,7 +470,7 @@ pub fn run_with_progress(
         files.extend(snapshot(p)?);
         let work = super::rpc::project_work_dir(path);
         let r = render_store::acquire(&tools, p, &work, None)?;
-        if r.report.decoded_duration_ms.abs_diff(p.total_duration_ms()) > 120 {
+        if r.report.decoded_duration_ms.abs_diff(p.rendered_total_duration_ms()) > 120 {
             return Err(EditorError::invalid_input("参考片时长异常，未自动修复"));
         }
         if r.reused {
@@ -682,20 +693,27 @@ pub fn timeline_key(project: &ProjectFile) -> Result<[u8; 32], EditorError> {
     serde_json::to_writer(
         &mut hash,
         &(
-            &project.project_id,
-            project.revision,
-            project.fps,
-            project.width,
-            project.height,
-            &project.tracks,
-            &project.subtitles,
-            &project.overlays,
-            &project.packaging,
-            &project.audio_mix,
-            &project.audio_clips,
-            project.target_lufs,
-            media,
-            audit_history,
+            (
+                &project.project_id,
+                project.revision,
+                project.fps,
+                project.width,
+                project.height,
+                &project.tracks,
+                &project.audio_tracks,
+                &project.time_jumps,
+                &project.ending_preset,
+            ),
+            (
+                &project.subtitles,
+                &project.overlays,
+                &project.packaging,
+                &project.audio_mix,
+                &project.audio_clips,
+                project.target_lufs,
+                media,
+                audit_history,
+            ),
         ),
     )
     .map_err(|_| EditorError::invalid_input("无法核对工程版本"))?;

@@ -127,7 +127,7 @@ impl ScriptContext {
                         d.intensity != 0
                     } else {
                         d.intensity == 0
-                            || !super::scoring::SCORING_PROFILES
+                            || !super::scoring::scoring_profiles()
                                 .iter()
                                 .any(|v| v.id == d.music_profile)
                     }

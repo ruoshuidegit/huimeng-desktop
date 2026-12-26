@@ -207,26 +207,63 @@ impl Ducking {
             }
         }
         if mix.dub_volume > 0.001 {
-            spans.extend(
-                project
-                    .audio_clips
-                    .iter()
-                    .filter(|c| {
-                        c.track_id == "a2" && !c.muted && c.volume > 0.001 && c.duration_ms > 0
-                    })
-                    .map(|c| (c.start_ms, c.end_ms())),
-            );
+            for c in project.audio_clips.iter().filter(|c| {
+                c.track_id == "a2" && !c.muted && c.volume > 0.001 && c.duration_ms > 0
+            }) {
+                if c.stem_origin.as_deref() == Some("separated") {
+                    let start = c.start_ms;
+                    let end = c.end_ms();
+                    let mut cues: Vec<Span> = project
+                        .subtitles
+                        .iter()
+                        .map(|sub| (sub.start_ms.max(start), sub.end_ms.min(end)))
+                        .filter(|(a, b)| a < b)
+                        .collect();
+                    if cues.is_empty() {
+                        let rate = c.speed.max(0.1);
+                        let src = scan(
+                            tools,
+                            Path::new(&c.path),
+                            c.source_in_ms,
+                            c.effective_source_duration_ms(),
+                        )?;
+                        for (a, b) in src {
+                            let s = start + (a as f64 / rate).round() as u64;
+                            let e = (start + (b as f64 / rate).round() as u64).min(end);
+                            if e > s {
+                                cues.push((s, e));
+                                detected += 1;
+                            }
+                        }
+                    }
+                    spans.extend(cues);
+                } else {
+                    spans.push((c.start_ms, c.end_ms()));
+                }
+            }
         }
         Ok(Self::new(mix, spans, detected))
     }
     pub fn for_export(project: &ProjectFile, tools: &FfmpegTools) -> Result<Self, EditorError> {
+        let (a3_muted, a3_vol, _) = super::model::effective_audio_track_state(project, "a3");
         if project.audio_mix.music_duck
+            && !a3_muted
+            && a3_vol > 0.001
             && project
                 .audio_clips
                 .iter()
                 .any(|a| a.track_id == "a3" && !a.muted)
         {
-            Self::analyze(project, tools)
+            let mut duck = Self::analyze(project, tools)?;
+            if !project.time_jump_shifts_ms().is_empty() {
+                let shifted_spans: Vec<(u64, u64)> = duck
+                    .spans
+                    .into_iter()
+                    .filter_map(|(s, e)| project.shift_interval_for_time_jumps(s, e))
+                    .collect();
+                duck = Self::new(&project.audio_mix, shifted_spans, duck.detected);
+            }
+            Ok(duck)
         } else {
             Ok(Self::new(&project.audio_mix, Vec::new(), 0))
         }
@@ -419,5 +456,80 @@ mod tests {
         let spans = voice_regions(&pcm).unwrap();
         let covered: u64 = spans.iter().map(|(a, b)| b - a).sum();
         assert!(covered <= 6_500, "ambient noise saturated ducking: {covered}ms / 10000ms");
+    }
+
+    #[test]
+    fn separated_a2_vocal_only_ducks_on_subtitle_spans() {
+        use crate::editor_core::model::{init_project_from_media, MediaAsset, SubtitleCue};
+        let mut proj = init_project_from_media(
+            Some("sep_duck_test".into()),
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "/tmp/nonexistent.mp4".into(),
+                duration_ms: 10_000,
+                width: 1280,
+                height: 720,
+                fps: 25.0,
+                has_audio: true,
+                size_bytes: 1024,
+                sha256_prefix: "deadbeef".into(),
+                preview: None,
+            },
+        );
+        proj.audio_mix.mute_original_audio = true;
+        proj.audio_mix.music_duck = true;
+        proj.audio_mix.music_duck_db = 6.5;
+        proj.audio_mix.music_release_ms = 500;
+        proj.subtitles = vec![
+            SubtitleCue {
+                cue_id: "s1".into(),
+                start_ms: 1_000,
+                end_ms: 2_000,
+                text: "第一句".into(),
+                role: "dialogue".into(),
+                typo_hint: None,
+            },
+            SubtitleCue {
+                cue_id: "s2".into(),
+                start_ms: 7_000,
+                end_ms: 8_000,
+                text: "第二句".into(),
+                role: "dialogue".into(),
+                typo_hint: None,
+            },
+        ];
+        proj.audio_clips.push(AudioClip {
+            clip_id: "sep_v".into(),
+            track_id: "a2".into(),
+            label: "分离人声 (本地 MRX)".into(),
+            path: "/tmp/nonexistent_voc.wav".into(),
+            start_ms: 0,
+            duration_ms: 10_000,
+            source_in_ms: 0,
+            source_duration_ms: 10_000,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: Vec::new(),
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: Some("local_mrx_onnx".into()),
+            stem_origin: Some("separated".into()),
+            waveform_peaks: Vec::new(),
+        });
+        let tools = FfmpegTools {
+            ffmpeg_bin: "ffmpeg".into(),
+            ffprobe_bin: "ffprobe".into(),
+            encoder: "libx264".into(),
+        };
+        let curve = Ducking::analyze(&proj, &tools).unwrap();
+        assert_eq!(curve.spans, vec![(1_000, 2_000), (7_000, 8_000)]);
+        assert!((curve.level(1_500) - curve.gain).abs() < 1e-6);
+        assert!((curve.level(4_500) - 1.0).abs() < 1e-6);
+        assert!((curve.level(7_500) - curve.gain).abs() < 1e-6);
+        assert!((curve.level(9_500) - 1.0).abs() < 1e-6);
     }
 }

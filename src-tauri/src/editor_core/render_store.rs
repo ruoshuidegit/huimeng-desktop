@@ -118,7 +118,7 @@ pub(super) fn acquire(
         if r.key == current_key
             && r.report
                 .decoded_duration_ms
-                .abs_diff(project.total_duration_ms())
+                .abs_diff(project.rendered_total_duration_ms())
                 <= 120
             && known_file(&master, &r.movie_digest)
             && known_file(&basis, &r.basis_digest)

@@ -583,37 +583,135 @@ pub(super) fn detect_mono_phase_cancellation(
     out
 }
 
-pub(super) fn scan_file_mono_phase(tools: &FfmpegTools, video: &Path) -> Vec<String> {
+pub(super) const QUIET_HF_HISS_THRESHOLD_DBFS: f64 = -64.0;
+
+#[derive(Debug, Default)]
+pub(super) struct AudioQcScan {
+    pub mono_phase_warnings: Vec<String>,
+    pub quiet_hf_hiss_p10_dbfs: Option<f64>,
+    pub hf_hiss_warning: Option<String>,
+}
+
+/// 统计安静段（`-92 < full_db <= -24 dBFS`）经二阶级联 `4 kHz` 高通后的块级 HF RMS (dBFS)。
+pub(super) fn collect_quiet_hf_block_dbs(
+    samples: &[Frame],
+    sample_rate_hz: usize,
+    out: &mut Vec<f64>,
+) {
+    let block_len = sample_rate_hz / 4;
+    if sample_rate_hz == 0 || block_len == 0 || samples.len() < block_len {
+        return;
+    }
+    let dt = 1.0 / sample_rate_hz as f64;
+    let rc = 1.0 / (2.0 * std::f64::consts::PI * 4000.0);
+    let alpha = rc / (rc + dt);
+    let mut hp1_px = [0.0_f64; 2];
+    let mut hp1_py = [0.0_f64; 2];
+    let mut hp2_px = [0.0_f64; 2];
+    let mut hp2_py = [0.0_f64; 2];
+
+    for block in samples.chunks_exact(block_len) {
+        let mut full_pow = 0.0_f64;
+        let mut hf_pow = 0.0_f64;
+        for &[l, r] in block {
+            let xs = [l as f64, r as f64];
+            for ch in 0..2 {
+                let x = xs[ch];
+                full_pow += x * x;
+                let y1 = alpha * (hp1_py[ch] + x - hp1_px[ch]);
+                hp1_px[ch] = x;
+                hp1_py[ch] = y1;
+                let y2 = alpha * (hp2_py[ch] + y1 - hp2_px[ch]);
+                hp2_px[ch] = y1;
+                hp2_py[ch] = y2;
+                hf_pow += y2 * y2;
+            }
+        }
+        let denom = (block.len() * 2) as f64;
+        let full_rms = (full_pow / denom).sqrt();
+        let full_db = 20.0 * full_rms.max(1e-6).log10();
+        if full_db > -92.0 && full_db <= -24.0 {
+            let hf_rms = (hf_pow / denom).sqrt();
+            let hf_db = 20.0 * hf_rms.max(1e-6).log10();
+            out.push(hf_db);
+        }
+    }
+}
+
+fn percentile_10_dbfs(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((values.len() - 1) as f64 * 0.10).floor() as usize;
+    Some((values[idx] * 10.0).round() / 10.0)
+}
+
+#[cfg(test)]
+pub(super) fn compute_quiet_hf_hiss_p10_dbfs(
+    samples: &[Frame],
+    sample_rate_hz: usize,
+) -> Option<f64> {
+    let mut blocks = Vec::new();
+    collect_quiet_hf_block_dbs(samples, sample_rate_hz, &mut blocks);
+    percentile_10_dbfs(&mut blocks)
+}
+
+pub(super) fn format_hf_hiss_warning(p10_dbfs: Option<f64>) -> Option<String> {
+    let p10 = p10_dbfs?;
+    (p10 > QUIET_HF_HISS_THRESHOLD_DBFS).then(|| {
+        format!(
+            "安静段高频底噪偏高：P10 高频本底 {p10:.1} dBFS（阈值 ≤ {QUIET_HF_HISS_THRESHOLD_DBFS:.1} dBFS，建议开启「AI 音质精修」）"
+        )
+    })
+}
+
+pub(super) fn scan_file_audio_qc(tools: &FfmpegTools, video: &Path) -> AudioQcScan {
     let Ok(track) = Track::open(tools, video, 0.0) else {
-        return Vec::new();
+        return AudioQcScan::default();
     };
-    if track.channels < 2 {
-        return Vec::new();
+    if track.channels == 0 {
+        return AudioQcScan::default();
     }
     let probe_end = super::ffmpeg::probe_media(tools, video)
         .map(|a| a.duration_ms.min(600_000))
         .unwrap_or(0);
     if probe_end < 250 {
-        return Vec::new();
+        return AudioQcScan::default();
     }
     let mut warnings = Vec::new();
+    let mut quiet_hf_blocks = Vec::new();
     let mut pos = 0_u64;
     while pos < probe_end {
         let stop = (pos + CHUNK_MS).min(probe_end);
         let Ok(frames) = track.decode(tools, pos, stop) else {
             break;
         };
-        for (s, e, drop_db, corr) in detect_mono_phase_cancellation(&frames, pos) {
-            warnings.push(format!(
-                "声道反相告警：{s}–{e}ms 单声道折叠衰减 {drop_db:.1} dB（相关系数 {corr:.2}）"
-            ));
-            if warnings.len() >= 12 {
-                return warnings;
+        collect_quiet_hf_block_dbs(&frames, RATE * 1000, &mut quiet_hf_blocks);
+        if track.channels >= 2 && warnings.len() < 12 {
+            for (s, e, drop_db, corr) in detect_mono_phase_cancellation(&frames, pos) {
+                warnings.push(format!(
+                    "声道反相告警：{s}–{e}ms 单声道折叠衰减 {drop_db:.1} dB（相关系数 {corr:.2}）"
+                ));
+                if warnings.len() >= 12 {
+                    break;
+                }
             }
         }
         pos = stop;
     }
-    warnings
+    let quiet_hf_hiss_p10_dbfs = percentile_10_dbfs(&mut quiet_hf_blocks);
+    let hf_hiss_warning = format_hf_hiss_warning(quiet_hf_hiss_p10_dbfs);
+    AudioQcScan {
+        mono_phase_warnings: warnings,
+        quiet_hf_hiss_p10_dbfs,
+        hf_hiss_warning,
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn scan_file_mono_phase(tools: &FfmpegTools, video: &Path) -> Vec<String> {
+    scan_file_audio_qc(tools, video).mono_phase_warnings
 }
 
 /// 纯数学检测：在静止画面与非对白窗内捕捉 80–450 Hz 规律瞬态脚步节奏（约 1.2–3.5 Hz）。
@@ -1294,5 +1392,44 @@ mod tests {
             .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
             .collect();
         assert!(detect_rhythmic_footstep_impulses(&tone, sr, &still, &[]).is_empty());
+    }
+
+    #[test]
+    fn quiet_hf_hiss_flags_hiss_and_ignores_low_hum_silence_or_loud() {
+        let sr = 16_000usize;
+        let len = sr; // 1.0s = 4 blocks of 250ms
+        let amp_hiss = 10.0_f32.powf(-42.0 / 20.0) * std::f32::consts::SQRT_2;
+        let hiss: Vec<Frame> = (0..len)
+            .map(|i| {
+                let s = amp_hiss * (2.0 * std::f32::consts::PI * 6000.0 * i as f32 / sr as f32).sin();
+                [s, s]
+            })
+            .collect();
+        let hiss_p10 = compute_quiet_hf_hiss_p10_dbfs(&hiss, sr).unwrap();
+        assert!(hiss_p10 > -55.0, "expected hiss P10 > -55.0, got {hiss_p10}");
+        assert!(format_hf_hiss_warning(Some(hiss_p10)).is_some());
+
+        let amp_hum = 10.0_f32.powf(-42.0 / 20.0) * std::f32::consts::SQRT_2;
+        let hum: Vec<Frame> = (0..len)
+            .map(|i| {
+                let s = amp_hum * (2.0 * std::f32::consts::PI * 250.0 * i as f32 / sr as f32).sin();
+                [s, s]
+            })
+            .collect();
+        let hum_p10 = compute_quiet_hf_hiss_p10_dbfs(&hum, sr).unwrap();
+        assert!(hum_p10 <= -64.0, "expected hum P10 <= -64.0, got {hum_p10}");
+        assert!(format_hf_hiss_warning(Some(hum_p10)).is_none());
+
+        let silence = vec![[0.0_f32, 0.0_f32]; len];
+        assert_eq!(compute_quiet_hf_hiss_p10_dbfs(&silence, sr), None);
+
+        let amp_loud = 10.0_f32.powf(-10.0 / 20.0) * std::f32::consts::SQRT_2;
+        let loud: Vec<Frame> = (0..len)
+            .map(|i| {
+                let s = amp_loud * (2.0 * std::f32::consts::PI * 6000.0 * i as f32 / sr as f32).sin();
+                [s, s]
+            })
+            .collect();
+        assert_eq!(compute_quiet_hf_hiss_p10_dbfs(&loud, sr), None);
     }
 }

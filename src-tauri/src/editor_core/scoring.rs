@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -141,135 +143,41 @@ pub struct ScoringProfileSpec {
     pub keywords: &'static [&'static str],
 }
 
-pub const SCORING_PROFILES: &[ScoringProfileSpec] = &[
-    ScoringProfileSpec {
-        id: "reversal",
-        name: "危局反转",
-        tempo: "106–120",
-        default_tension: "acute",
-        texture: "先把低声部压在悬置和弦上，在反转的一瞬让弦组与低鼓齐落，随后抽去一层，留住余悸。",
-        players: "低笙气柱与弦群震弓急速叠起，云锣和大堂鼓在反转点合击，切掉鼓尾后余下低胡泛音",
-        colour: "反转",
-        keywords: &["反转", "反制", "烈焰吞没", "火光吞没", "火焰吞没", "被火焰包围", "突然反击", "骤然反击", "逆袭"],
-    },
-    ScoringProfileSpec {
-        id: "vigilance",
-        name: "戒备加深",
-        tempo: "92–104",
-        default_tension: "tense",
-        texture: "中低声部的两音短句错开重拍，遇停顿让出半拍，挂住未解决的低音。",
-        players: "低笙先压住一个持续音，中胡以近距离弱短弓错开拍点，古琴低音区偶发闷音，留出大片空白",
-        colour: "戒备",
-        keywords: &["戒备", "警惕", "暗中窥视", "心生警觉", "暗藏威胁"],
-    },
-    ScoringProfileSpec {
-        id: "ambush",
-        name: "突袭",
-        tempo: "112–124",
-        default_tension: "acute",
-        texture: "短而清楚的开拍带入八分音型，突发动作处上下声部齐击一次，余下拍子继续走。",
-        players: "低胡群压弓急奏，低笙收紧和声，定音堂鼓与低弦在冲击处齐落，随即收住鼓尾",
-        colour: "突袭",
-        keywords: &["突袭", "中箭", "突发动作", "猝然", "遇袭", "骤袭", "偷袭"],
-    },
-    ScoringProfileSpec {
-        id: "chase",
-        name: "追逼与交锋",
-        tempo: "112–124",
-        default_tension: "tense",
-        texture: "低部保持可数的大拍，内声连续八分；距离缩短或交锋加剧时插入短组十六分，短奏错位推进。",
-        players: "大阮与革鼓稳住强拍，琵琶轮拨和弦组短弓交错推进，中胡在上方拉出成句的主题",
-        colour: "追逼",
-        keywords: &["追逐", "追赶", "追击", "冲刺", "逼近", "热血", "激战", "打斗", "交锋", "战斗", "奔跑"],
-    },
-    ScoringProfileSpec {
-        id: "lament",
-        name: "悲意与告别",
-        tempo: "78–94",
-        default_tension: "calm",
-        texture: "保留均匀内拍，低部作向下的和声进行，主线用长弓延展，句末减去打击，留住和声尾韵。",
-        players: "中胡和弦组舒展开主题，大阮在换和声时落根音，笙的内声缓缓下行，箫在收句处响应",
-        colour: "悲意",
-        keywords: &["悲", "哀", "告别", "诀别", "伤感", "凋零", "泪", "祭奠"],
-    },
-    ScoringProfileSpec {
-        id: "resolve",
-        name: "坚定与展望",
-        tempo: "96–110",
-        default_tension: "calm",
-        texture: "舒开节拍，低部换向，上方旋律从短音展为长句，最后一个和弦保留内声运动。",
-        players: "中胡与弦组接回主题，大阮交代和声走向，笙从窄音程展开，琵琶在弱拍上托住前进感",
-        colour: "释然",
-        keywords: &["坚定", "展望", "释然", "决心", "启程", "希望", "落定"],
-    },
-    ScoringProfileSpec {
-        id: "standoff",
-        name: "对峙与压迫",
-        tempo: "88–100",
-        default_tension: "tense",
-        texture: "低部以两拍为周期反复，中音固定音型错开半拍进入。双方僵持时重拍放宽，让张力由层次积累。",
-        players: "革鼓以相隔两拍的闷击压住重心，大提琴持续低音，低笙与中胡用缓慢逆行的长音挤压和声",
-        colour: "压迫",
-        keywords: &["对峙", "压迫", "僵持", "危机", "威胁", "凶险", "危险", "杀意", "危急", "推进"],
-    },
-    ScoringProfileSpec {
-        id: "suspense",
-        name: "悬疑与试探",
-        tempo: "84–96",
-        default_tension: "uneasy",
-        texture: "低部暗涌，中声部以不等长的短音制造迟疑，每次停顿都留住一层极弱的颤音。",
-        players: "古琴低弦滑音在近处断续出现，箫的气声织入远处低弦颤音，停在未解和声上",
-        colour: "悬疑",
-        keywords: &["悬疑", "试探", "推理", "不安", "沉思", "绷紧", "紧张", "秘密"],
-    },
-    ScoringProfileSpec {
-        id: "lively",
-        name: "欢快与诙谐",
-        tempo: "106–120",
-        default_tension: "calm",
-        texture: "低音在正拍上支撑，中声部以弹跳的八分和弱拍应答；笑点短停半拍，下一句即接回原步速。",
-        players: "大阮沿根音跳进，琵琶和扬琴分摊弱拍，中胡留住暖和声，笛子用短句呼应人物动作",
-        colour: "欢快",
-        keywords: &["欢快", "欢腾", "诙谐", "搞怪", "嬉闹", "搞笑", "逗趣", "轻快", "拌嘴"],
-    },
-    ScoringProfileSpec {
-        id: "epic",
-        name: "史诗与揭示",
-        tempo: "76–96",
-        default_tension: "calm",
-        texture: "以开阔的大拍打底，内声八分流动，空间展开时逐层打开音域，重音集中在揭示点。",
-        players: "大阮与低弦撑开底部，笙和弦组由内向外展开，长笛引出主题，堂鼓标出空间揭示",
-        colour: "恢弘",
-        keywords: &["史诗", "古墓", "秘境", "揭示", "宏大", "降世"],
-    },
-    ScoringProfileSpec {
-        id: "quiet",
-        name: "温柔与回忆",
-        tempo: "88–100",
-        default_tension: "calm",
-        texture: "低部用连贯的长线走过换和声，中声部柔和分解和弦，旋律句尾留出呼吸，轻声处仍有内拍。",
-        players: "中胡与弦组托出长线，大阮柔和换根音，琵琶分解和弦穿过旋律空隙，箫轻声回应",
-        colour: "温柔",
-        keywords: &["温柔", "温情", "宁静", "舒缓", "静修", "回忆", "旧忆", "安宁", "亲密", "柔情"],
-    },
-    ScoringProfileSpec {
-        id: "daily",
-        name: "市井与日常",
-        tempo: "96–108",
-        default_tension: "calm",
-        texture: "低部稳住拍点，中声部以轻巧的分解和弦移动，上方主题从容回答；对白来时收短高音，维持底部律动。",
-        players: "琵琶与中胡交接短主题，大阮轻快走根音，弦组的分解和弦维持流动，笛子在句尾应答",
-        colour: "日常",
-        keywords: &["日常", "坊市", "生活", "烟火", "闲适", "集市", "街市"],
-    },
-];
+/// 返回由加密内置 `score_rules.enc` 解密生成的配乐情绪档案切片（进程内只解密泄漏一次）。
+pub fn scoring_profiles() -> &'static [ScoringProfileSpec] {
+    static PROFILES: OnceLock<&'static [ScoringProfileSpec]> = OnceLock::new();
+    PROFILES.get_or_init(|| {
+        let leaked: Vec<ScoringProfileSpec> = score_rules()
+            .profiles
+            .iter()
+            .map(|p| {
+                let kws: Vec<&'static str> = p
+                    .keywords
+                    .iter()
+                    .map(|k| Box::leak(k.clone().into_boxed_str()) as &'static str)
+                    .collect();
+                ScoringProfileSpec {
+                    id: Box::leak(p.id.clone().into_boxed_str()),
+                    name: Box::leak(p.name.clone().into_boxed_str()),
+                    tempo: Box::leak(p.tempo.clone().into_boxed_str()),
+                    default_tension: Box::leak(p.default_tension.clone().into_boxed_str()),
+                    texture: Box::leak(p.texture.clone().into_boxed_str()),
+                    players: Box::leak(p.guofeng_players.clone().into_boxed_str()),
+                    colour: Box::leak(p.colour.clone().into_boxed_str()),
+                    keywords: Box::leak(kws.into_boxed_slice()),
+                }
+            })
+            .collect();
+        Box::leak(leaked.into_boxed_slice())
+    })
+}
 
 fn find_scoring_profile(id: &str) -> Option<&'static ScoringProfileSpec> {
-    SCORING_PROFILES.iter().find(|p| p.id == id)
+    scoring_profiles().iter().find(|p| p.id == id)
 }
 
 pub fn list_scoring_profiles() -> Value {
-    let items: Vec<Value> = SCORING_PROFILES
+    let items: Vec<Value> = scoring_profiles()
         .iter()
         .map(|p| {
             json!({
@@ -286,19 +194,233 @@ pub fn list_scoring_profiles() -> Value {
     Value::Array(items)
 }
 
+include!(concat!(env!("OUT_DIR"), "/score_rules_key.rs"));
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScoreRuleProfile {
+    pub id: String,
+    pub name: String,
+    pub canonical_mood_role: String,
+    pub tempo: String,
+    pub default_tension: String,
+    pub texture: String,
+    pub guofeng_players: String,
+    pub colour: String,
+    pub colour_phrase: String,
+    pub dark_pressure_prompt: String,
+    pub keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GenreArrangement {
+    pub keywords: Vec<String>,
+    pub use_profile_guofeng_players: bool,
+    pub normal: String,
+    pub dark: String,
+    pub shock: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArrangementSuffix {
+    pub normal: String,
+    pub dark: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PressureLevel {
+    pub label: String,
+    pub movement: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TensionGuardrails {
+    pub release_keywords: Vec<String>,
+    pub unresolved_keywords: Vec<String>,
+    pub fire_reversal_keywords: Vec<String>,
+    pub active_threat_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContrastRules {
+    pub shared_motif_markers: Vec<String>,
+    pub bounce_markers: Vec<String>,
+    pub tail_strip_phrases: Vec<String>,
+    pub cut_tail_return_ms_cap: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MusicGuardrails {
+    pub opening_restraint: String,
+    pub action_demelodize: String,
+    pub dense_dialogue_no_pop_drums: String,
+    pub anti_fragment_rule: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScoreRules {
+    pub schema_version: u32,
+    pub anti_fragment_ms: u64,
+    pub opening_restraint_ms: u64,
+    pub threat_profiles: Vec<String>,
+    pub shock_profiles: Vec<String>,
+    pub profiles: Vec<ScoreRuleProfile>,
+    pub genre_priority: Vec<String>,
+    pub genre_arrangements: BTreeMap<String, GenreArrangement>,
+    pub arrangement_suffix: ArrangementSuffix,
+    pub pressure_levels: BTreeMap<String, PressureLevel>,
+    pub tension_guardrails: TensionGuardrails,
+    pub contrast_rules: ContrastRules,
+    pub music_guardrails: MusicGuardrails,
+}
+
+pub fn score_rules() -> &'static ScoreRules {
+    static RULES: OnceLock<ScoreRules> = OnceLock::new();
+    RULES.get_or_init(|| {
+        use flate2::read::DeflateDecoder;
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+        use std::io::Read;
+        use zeroize::Zeroize;
+
+        let mut key_bytes = [0u8; 32];
+        for i in 0..32 {
+            key_bytes[i] = SCORE_RULES_KEY_MASK_A[i] ^ SCORE_RULES_KEY_MASK_B[i];
+        }
+        let unbound =
+            UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("配乐规则密钥无效");
+        key_bytes.zeroize();
+        let key = LessSafeKey::new(unbound);
+
+        let mut buf = include_bytes!(concat!(env!("OUT_DIR"), "/score_rules.enc")).to_vec();
+        let plain = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(SCORE_RULES_NONCE),
+                Aad::from(b"hm-score-rules-v1"),
+                &mut buf,
+            )
+            .expect("内置配乐规则校验失败");
+
+        let mut json_bytes = Vec::new();
+        DeflateDecoder::new(&*plain)
+            .read_to_end(&mut json_bytes)
+            .expect("内置配乐规则解压失败");
+        buf.zeroize();
+
+        let parsed: ScoreRules =
+            serde_json::from_slice(&json_bytes).expect("内置配乐规则解析失败");
+        json_bytes.zeroize();
+        assert_eq!(parsed.schema_version, 1, "score_rules schema_version 不匹配");
+        parsed
+    })
+}
+
+fn find_rule_profile<'a>(rules: &'a ScoreRules, id: &str) -> Option<&'a ScoreRuleProfile> {
+    rules.profiles.iter().find(|p| p.id == id)
+}
+
+pub fn resolve_genre_key(style_text: &str) -> &'static str {
+    let rules = score_rules();
+    let text = style_text.trim().to_lowercase();
+    if text.is_empty() {
+        return "fallback";
+    }
+    for key in &rules.genre_priority {
+        if key == "fallback" {
+            continue;
+        }
+        if let Some(spec) = rules.genre_arrangements.get(key) {
+            if spec.keywords.iter().any(|kw| text.contains(&kw.to_lowercase())) {
+                return key.as_str();
+            }
+        }
+    }
+    "fallback"
+}
+
+pub fn resolve_cue_arrangement(style_text: &str, profile_id: &str) -> (String, String) {
+    let rules = score_rules();
+    let profile = find_rule_profile(rules, profile_id)
+        .or_else(|| find_rule_profile(rules, "daily"))
+        .expect("score_rules 缺少 daily 画像");
+    let genre_key = resolve_genre_key(style_text);
+    let genre_spec = rules
+        .genre_arrangements
+        .get(genre_key)
+        .or_else(|| rules.genre_arrangements.get("fallback"))
+        .expect("score_rules 缺少 fallback 曲风");
+    let dark = rules.threat_profiles.iter().any(|p| p == &profile.id);
+    let shock = rules.shock_profiles.iter().any(|p| p == &profile.id);
+    let voices = if genre_spec.use_profile_guofeng_players {
+        profile.guofeng_players.clone()
+    } else if dark && shock {
+        genre_spec.shock.clone()
+    } else if dark {
+        genre_spec.dark.clone()
+    } else {
+        genre_spec.normal.clone()
+    };
+    let suffix = if dark {
+        &rules.arrangement_suffix.dark
+    } else {
+        &rules.arrangement_suffix.normal
+    };
+    (voices.clone(), format!("影视合奏配器：{voices}。{suffix}"))
+}
+
+fn build_music_guardrails_clause(
+    start_ms: u64,
+    profile_id: &str,
+    tension: &str,
+    is_dialogue_dense: bool,
+) -> String {
+    let rules = score_rules();
+    let mut parts = Vec::new();
+    let is_shock = rules.shock_profiles.iter().any(|p| p == profile_id);
+    if start_ms < rules.opening_restraint_ms && !is_shock && tension != "acute" {
+        parts.push(rules.music_guardrails.opening_restraint.as_str());
+    }
+    if matches!(profile_id, "chase" | "ambush" | "reversal") {
+        parts.push(rules.music_guardrails.action_demelodize.as_str());
+    }
+    if is_dialogue_dense {
+        parts.push(rules.music_guardrails.dense_dialogue_no_pop_drums.as_str());
+    }
+    parts.join("")
+}
+
+fn pressure_prompt_for(level: &str) -> &'static str {
+    static PROMPTS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    let map = PROMPTS.get_or_init(|| {
+        let rules = score_rules();
+        rules
+            .pressure_levels
+            .iter()
+            .map(|(k, v)| (k.clone(), format!("戏剧张力：{}。{}", v.label, v.movement)))
+            .collect()
+    });
+    map.get(level)
+        .or_else(|| map.get("calm"))
+        .map(String::as_str)
+        .unwrap_or("戏剧张力：平稳。让主题从容展开。")
+}
+
 pub fn resolve_scoring_profile(
     explicit_id: Option<&str>,
     mood: &str,
     tension_override: Option<&str>,
 ) -> (&'static ScoringProfileSpec, &'static str, &'static str) {
+    let rules = score_rules();
     let mut profile = explicit_id
         .and_then(find_scoring_profile)
         .or_else(|| {
-            SCORING_PROFILES
+            rules
+                .profiles
                 .iter()
-                .find(|p| p.keywords.iter().any(|kw| mood.contains(kw)))
+                .find(|p| p.keywords.iter().any(|kw| mood.contains(kw.as_str())))
+                .and_then(|p| find_scoring_profile(&p.id))
         })
-        .unwrap_or_else(|| find_scoring_profile("daily").unwrap());
+        .or_else(|| find_scoring_profile("daily"))
+        .or_else(|| scoring_profiles().first())
+        .expect("score_rules 缺少可用配乐模板");
 
     let mut level = match tension_override {
         Some("calm") => "calm",
@@ -308,51 +430,43 @@ pub fn resolve_scoring_profile(
         _ => profile.default_tension,
     };
 
-    let has_release = ["危机已解除", "危险已解除", "危机解除", "危险解除", "威胁已消失", "威胁消失", "确认安全", "终于脱险", "化险为夷", "放下戒备", "如释重负"]
-        .iter()
-        .any(|kw| mood.contains(kw));
-    let has_unresolved = ["未解除", "未解", "仍在", "尚未", "未退"].iter().any(|kw| mood.contains(kw));
-    let has_fire_reversal = ["火光吞没", "火焰吞没", "烈焰吞没", "突然反击", "骤然反击"]
-        .iter()
-        .any(|kw| mood.contains(kw));
-    let has_active_threat = ["持刃逼近", "持刀逼近", "以刀相逼", "刀锋逼近", "中箭", "遭袭", "突袭"]
-        .iter()
-        .any(|kw| mood.contains(kw));
+    let tg = &rules.tension_guardrails;
+    let has_release = tg.release_keywords.iter().any(|kw| mood.contains(kw.as_str()));
+    let has_unresolved = tg.unresolved_keywords.iter().any(|kw| mood.contains(kw.as_str()));
+    let has_fire_reversal = tg.fire_reversal_keywords.iter().any(|kw| mood.contains(kw.as_str()));
+    let has_active_threat = tg.active_threat_keywords.iter().any(|kw| mood.contains(kw.as_str()));
 
     if has_release && !has_unresolved {
         if matches!(profile.id, "ambush" | "reversal" | "standoff" | "chase" | "vigilance" | "suspense") {
-            profile = find_scoring_profile("resolve").unwrap();
+            if let Some(next_prof) = find_scoring_profile("resolve") {
+                profile = next_prof;
+            }
         }
         level = "calm";
     } else if has_fire_reversal {
-        profile = find_scoring_profile("reversal").unwrap();
+        if let Some(next_prof) = find_scoring_profile("reversal") {
+            profile = next_prof;
+        }
         level = "acute";
     } else if has_active_threat && matches!(profile.id, "resolve" | "daily" | "quiet" | "lively" | "suspense") {
-        profile = find_scoring_profile("standoff").unwrap();
+        if let Some(next_prof) = find_scoring_profile("standoff") {
+            profile = next_prof;
+        }
         level = "tense";
     }
 
     if matches!(level, "tense" | "acute") && matches!(profile.id, "daily" | "quiet" | "lively" | "resolve") {
-        profile = find_scoring_profile(if level == "acute" { "ambush" } else { "standoff" }).unwrap();
+        let target_id = if level == "acute" { "ambush" } else { "standoff" };
+        if let Some(next_prof) = find_scoring_profile(target_id) {
+            profile = next_prof;
+        }
     } else if level == "uneasy" && matches!(profile.id, "daily" | "lively" | "quiet") {
-        profile = find_scoring_profile("vigilance").unwrap();
+        if let Some(next_prof) = find_scoring_profile("vigilance") {
+            profile = next_prof;
+        }
     }
 
-    let (pressure_label, pressure_movement) = match level {
-        "calm" => ("平稳", "让主题从容展开。"),
-        "uneasy" => ("微紧", "保留一条低部脉搏，答句末音悬而未决。"),
-        "tense" => ("紧张", "缩短内声反复的间隔，用悬置和声牵住注意力，表情或光线变暖时仍保持底拍。"),
-        _ => ("高压", "低部稳定压拍，短弓与拨弦错开推进，冲突落点合奏一次，落点之后留住余压。"),
-    };
-    let pressure_prompt = match level {
-        "calm" => "戏剧张力：平稳。让主题从容展开。",
-        "uneasy" => "戏剧张力：微紧。保留一条低部脉搏，答句末音悬而未决。",
-        "tense" => "戏剧张力：紧张。缩短内声反复的间隔，用悬置和声牵住注意力。",
-        _ => "戏剧张力：高压。低部稳定压拍，短弓与拨弦错开推进，冲突落点合奏一次，落点之后留住余压。",
-    };
-    let _ = (pressure_label, pressure_movement);
-
-    (profile, level, pressure_prompt)
+    (profile, level, pressure_prompt_for(level))
 }
 
 pub fn scoring_config_path() -> Result<PathBuf, EditorError> {
@@ -767,7 +881,17 @@ pub fn build_project_cue_sheet(project: &ProjectFile, params: &Value) -> Result<
         })
         .unwrap_or_default();
 
-    let bpm_hint = project.last_rhythm.as_ref().and_then(|r| r.bpm);
+    let reference_bpm = params["reference_music_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_file())
+        .and_then(|p| {
+            let tools = super::ffmpeg::resolve_ffmpeg_tools().ok()?;
+            super::music_align::extract_reference_music_bpm(&tools, p)
+        });
+    let bpm_hint = reference_bpm.or_else(|| project.last_rhythm.as_ref().and_then(|r| r.bpm));
     let pace_hint = if shots_in_win.len() >= (duration_s as usize / 2).max(4) {
         "快节奏凌厉切镜"
     } else if shots_in_win.len() <= 2 {
@@ -851,11 +975,17 @@ pub fn build_project_cue_sheet(project: &ProjectFile, params: &Value) -> Result<
     let bpm_clause = bpm_hint
         .map(|b| format!("，基准速度约 {b:.1} BPM"))
         .unwrap_or_default();
+    let (arrangement_voices, arrangement_line) = resolve_cue_arrangement(style, profile_spec.id);
+    let guardrails = build_music_guardrails_clause(
+        start_ms,
+        profile_spec.id,
+        final_tension,
+        !speech_spans.is_empty(),
+    );
     let header = format!(
-        "请为短剧《{}》创作一段 {duration_s} 秒、风格为「{style}」、核心情绪为「{mood}」、配器模板「{}」的纯器乐影视配乐（纯器乐，全程无人声、无歌唱{bpm_clause}，配合{pace_hint}）：\n影视合奏配器：{}\n节奏与织体：目标脉搏 {} BPM。{}\n{pressure_prompt}\n混音约束：纯器乐，不要人声；对白期间压低中高频伴奏密度避让人声，句间呼吸区适度抬升织体。",
+        "请为短剧《{}》创作一段 {duration_s} 秒、风格为「{style}」、核心情绪为「{mood}」、配器模板「{}」的纯器乐影视配乐（纯器乐，全程无人声、无歌唱{bpm_clause}，配合{pace_hint}）：\n{arrangement_line}\n节奏与织体：目标脉搏 {} BPM。{}\n{pressure_prompt}\n{guardrails}\n混音约束：纯器乐，不要人声；对白期间压低中高频伴奏密度避让人声，句间呼吸区适度抬升织体。",
         project.name,
         profile_spec.name,
-        profile_spec.players,
         profile_spec.tempo,
         profile_spec.texture
     );
@@ -874,9 +1004,11 @@ pub fn build_project_cue_sheet(project: &ProjectFile, params: &Value) -> Result<
         "profile_name": profile_spec.name,
         "tension": final_tension,
         "target_tempo": profile_spec.tempo,
-        "players": profile_spec.players,
+        "players": arrangement_voices,
+        "genre_key": resolve_genre_key(style),
         "texture": profile_spec.texture,
         "bpm_hint": bpm_hint,
+        "reference_bpm": reference_bpm,
         "shot_count": shots_in_win.len(),
         "cue_count": cues.len(),
         "cues": cues,
@@ -1874,22 +2006,28 @@ fn build_cohesive_cue_prompt(
     palette_line: &str,
     profile: &ScoringProfileSpec,
     tension: &str,
+    start_ms: u64,
     duration_s: u64,
     reason: &str,
     part_note: Option<&str>,
 ) -> String {
+    let (_, arrangement_line) = resolve_cue_arrangement(palette_line, profile.id);
+    let guardrails = build_music_guardrails_clause(start_ms, profile.id, tension, true);
     let mut parts = vec![format!(
         "为短剧创作约 {duration_s} 秒的纯器乐背景音乐（仅器乐，无人声、无对白、无歌声）。主题：{palette_line}；本段剧情：{title}；情绪风格：「{}」；戏剧张力：{}。",
         profile.name,
         tension_label_zh(tension)
     )];
-    parts.push(format!("配器：{}；目标脉搏：{} BPM。", profile.players, profile.tempo));
+    parts.push(format!("{arrangement_line}目标脉搏：{} BPM。", profile.tempo));
     parts.push(format!("织体推进：{}", profile.texture));
     if !reason.trim().is_empty() {
         parts.push(format!("叙事重点：{}。", reason.trim()));
     }
     if let Some(note) = part_note {
         parts.push(note.to_string());
+    }
+    if !guardrails.is_empty() {
+        parts.push(guardrails);
     }
     parts.push("全集保持统一调式、核心主奏乐器与混音空间；乐句结构工整，尾拍自然留韵不断崖，适合同场无缝衔接延展。混音约束：给对白留出空间。".to_string());
     parts.join("")
@@ -1994,7 +2132,7 @@ fn parse_legacy_receipt_meta(preview: &str) -> Option<(String, String, String, S
         .trim()
         .to_string();
     let prof_name = preview.split_once("情绪风格：「")?.1.split_once("」")?.0.trim();
-    let profile = SCORING_PROFILES.iter().find(|p| p.name == prof_name)?;
+    let profile = scoring_profiles().iter().find(|p| p.name == prof_name)?;
     let tension_zh = preview
         .split_once("戏剧张力：")
         .and_then(|(_, rest)| rest.split_once('。'))
@@ -2452,10 +2590,11 @@ pub fn plan_episode_cloud_score_with_lib(
                 if cover_end < start_ms.saturating_add(min_s * 1000) {
                     continue;
                 }
-                let profile = SCORING_PROFILES
+                let profiles = scoring_profiles();
+                let profile = profiles
                     .iter()
                     .find(|sp| sp.id == dir.music_profile)
-                    .unwrap_or(&SCORING_PROFILES[0]);
+                    .unwrap_or(&profiles[0]);
                 let tension = intensity_to_tension(dir.intensity);
                 if k == 1 || cover_end.saturating_sub(start_ms) < 50_000 {
                     raw_add_cues.push((start_ms, cover_end, scene.title.clone(), profile, tension, dir.music_reason.clone(), None));
@@ -2508,10 +2647,11 @@ pub fn plan_episode_cloud_score_with_lib(
                 4
             };
             let (prof_id, act_title, tension) = EPISODE_ACT_TEMPLATES[tpl_pos];
-            let profile = SCORING_PROFILES
+            let profiles = scoring_profiles();
+            let profile = profiles
                 .iter()
                 .find(|sp| sp.id == prof_id)
-                .unwrap_or(&SCORING_PROFILES[0]);
+                .unwrap_or(&profiles[0]);
             let span = end_ms.saturating_sub(start_ms);
             let is_final = s_idx + 1 == m;
             let cover_end = end_ms.saturating_sub(if !is_final && span >= 38_000 { 5_000 } else { 0 });
@@ -2539,10 +2679,11 @@ pub fn plan_episode_cloud_score_with_lib(
                 4
             };
             let (prof_id, title, tension) = EPISODE_ACT_TEMPLATES[tpl_pos];
-            let profile = SCORING_PROFILES
+            let profiles = scoring_profiles();
+            let profile = profiles
                 .iter()
                 .find(|sp| sp.id == prof_id)
-                .unwrap_or(&SCORING_PROFILES[0]);
+                .unwrap_or(&profiles[0]);
             let raw_start = (idx as f64 * step) as u64;
             let raw_end = if idx + 1 == count {
                 total_ms
@@ -2580,11 +2721,39 @@ pub fn plan_episode_cloud_score_with_lib(
     }
 
     raw_add_cues.sort_by_key(|item| item.0);
-    // 确保作曲段互不重叠
+    // 确保作曲段互不重叠，并将紧跟留白后不足 anti_fragment_ms（4s）的碎段并入留白。
+    let rules = score_rules();
+    let anti_frag_ms = rules.anti_fragment_ms;
     let mut non_overlap = Vec::new();
     let mut cursor_end = 0u64;
     for item in raw_add_cues {
         if item.0 < cursor_end {
+            continue;
+        }
+        let dur_ms = item.1.saturating_sub(item.0);
+        let has_silence_gap = (include_silence && item.0 > cursor_end.saturating_add(1500))
+            || draft_cues.iter().any(|dc| {
+                dc["action"].as_str() == Some("silence")
+                    && dc["end_ms"].as_u64().unwrap_or(0) > cursor_end
+                    && dc["start_ms"].as_u64().unwrap_or(u64::MAX) <= item.0
+            });
+        if has_silence_gap && dur_ms < anti_frag_ms {
+            draft_cues.push(json!({
+                "action": "silence",
+                "start_ms": item.0,
+                "end_ms": item.1,
+                "duration_s": ((dur_ms as f64) / 1000.0).round() as u64,
+                "profile_id": "silence",
+                "profile_name": "留白・仅原声",
+                "tension": "calm",
+                "title": item.2,
+                "reason": "原声留白后不足4秒不新起碎片配乐",
+                "prompt_text": "",
+                "estimated_credits": 0.0,
+                "max_credits": 0.0,
+                "already_done": false
+            }));
+            cursor_end = item.1;
             continue;
         }
         cursor_end = item.1;
@@ -2616,7 +2785,7 @@ pub fn plan_episode_cloud_score_with_lib(
         Vec::new()
     };
 
-    let mut add_cues_json = Vec::new();
+    let mut add_cues_json: Vec<Value> = Vec::new();
     let mut est_total = 0.0f64;
     let mut max_total = 0.0f64;
     let mut full_est_total = 0.0f64;
@@ -2631,13 +2800,69 @@ pub fn plan_episode_cloud_score_with_lib(
     // (add_idx, profile_id, tension, dur_ms, uses)
     let mut cluster_leaders: Vec<(usize, &'static str, &'static str, u64, usize)> = Vec::new();
     let mut unavailable_warned = false;
+    let mut prev_profile_id: Option<&'static str> = None;
+    let mut prev_tension: Option<&'static str> = None;
 
     for (i, (start_ms, end_ms, title, profile, tension, reason, note)) in non_overlap.iter().enumerate() {
         let coverage_ms = end_ms.saturating_sub(*start_ms);
         let dur_s = (((coverage_ms as f64) / 1000.0).ceil() as u64).clamp(min_s, target_s);
         let will_tile = coverage_ms > dur_s.saturating_mul(1000).saturating_add(2_500);
         let is_split_cont = title.ends_with("・后段") || title.ends_with("・2/2") || title.ends_with("・3/3");
-        let prompt = build_cohesive_cue_prompt(title, &palette_line, profile, tension, dur_s, reason, note.as_deref());
+        let mut prompt = build_cohesive_cue_prompt(title, &palette_line, profile, tension, *start_ms, dur_s, reason, note.as_deref());
+        let dark = rules.threat_profiles.iter().any(|p| p == profile.id);
+        let was_dark = prev_profile_id.is_some_and(|pid| rules.threat_profiles.iter().any(|p| p == pid));
+        let transition = match (prev_profile_id, prev_tension) {
+            (None, _) => "start",
+            (Some(_), _) if dark && !was_dark => "break",
+            (Some(_), _) if was_dark && !dark => "release",
+            (Some(_), Some(pt)) if *tension == "acute" && pt != "acute" => "impact",
+            (Some(pid), Some(pt)) if pid != profile.id || pt != *tension => "change",
+            _ => "continue",
+        };
+        if let Some(pr) = find_rule_profile(rules, profile.id) {
+            const ARR_MARKER: &str = "影视合奏配器：";
+            let arr_pos = prompt.find(ARR_MARKER);
+            let motif_head = arr_pos.map(|i| &prompt[..i]).unwrap_or(&prompt);
+            let repeated = rules.contrast_rules.shared_motif_markers.iter().any(|m| motif_head.contains(m.as_str()));
+            let has_bounce = rules.contrast_rules.bounce_markers.iter().any(|m| motif_head.contains(m.as_str()));
+            let needs_revoice = (dark && (repeated || has_bounce)) || (was_dark && !dark && repeated);
+            let needs_colour = needs_revoice || (dark && matches!(transition, "break" | "impact" | "change"));
+            if needs_colour && !prompt.contains(&pr.colour_phrase) {
+                if let Some(arr_idx) = arr_pos {
+                    let mut head = prompt[..arr_idx].to_string();
+                    if needs_revoice {
+                        for m in rules
+                            .contrast_rules
+                            .shared_motif_markers
+                            .iter()
+                            .chain(rules.contrast_rules.bounce_markers.iter())
+                        {
+                            head = head.replace(m.as_str(), "");
+                        }
+                    }
+                    prompt = format!("{head}{}{}", pr.colour_phrase, &prompt[arr_idx..]);
+                } else {
+                    prompt = format!("{prompt}{}", pr.colour_phrase);
+                }
+            }
+            if dark && !pr.dark_pressure_prompt.is_empty() && !prompt.contains(&pr.dark_pressure_prompt) {
+                prompt.push_str(&pr.dark_pressure_prompt);
+            }
+        }
+        if matches!(transition, "break" | "release" | "impact") {
+            if let Some(prev_json) = add_cues_json.last_mut() {
+                prev_json["cut_tail"] = json!(true);
+                if let Some(prev_prompt) = prev_json["prompt_text"].as_str().map(str::to_string) {
+                    let mut cleaned = prev_prompt;
+                    for strip in &rules.contrast_rules.tail_strip_phrases {
+                        cleaned = cleaned.replace(strip.as_str(), "");
+                    }
+                    prev_json["prompt_text"] = json!(cleaned);
+                }
+            }
+        }
+        prev_profile_id = Some(profile.id);
+        prev_tension = Some(*tension);
         let job_id = format!("{batch_id}-c{:02}", i + 1);
         let receipt_path = jobs_dir.join(format!("{job_id}.json"));
         let exact_done = fs::read_to_string(&receipt_path)
@@ -2783,6 +3008,7 @@ pub fn plan_episode_cloud_score_with_lib(
             "profile_id": profile.id,
             "profile_name": profile.name,
             "tension": tension,
+            "transition": transition,
             "title": title,
             "reason": reason,
             "prompt_text": prompt,
@@ -3154,8 +3380,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
     let fade_out_ms = params["fade_out_ms"].as_u64().unwrap_or(1200).min(5000);
 
     let mut spent_or_reserved = 0.0f64;
-    // (start_ms, target_end_ms, title, job_id, wav_path, source_in_ms)
-    let mut succeeded: Vec<(u64, u64, String, String, PathBuf, u64)> = Vec::new();
+    // (start_ms, target_end_ms, title, job_id, wav_path, source_in_ms, profile_id, tension)
+    let mut succeeded: Vec<(u64, u64, String, String, PathBuf, u64, String, String)> = Vec::new();
     let mut wav_by_cue_idx: std::collections::HashMap<usize, (PathBuf, String)> = std::collections::HashMap::new();
     let mut failed = 0usize;
     let mut idempotent_hits = 0usize;
@@ -3173,6 +3399,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
         let prompt = cue["prompt_text"].as_str().unwrap_or("").trim().to_string();
         let title = cue["title"].as_str().unwrap_or("剧情配乐").to_string();
         let reuse_src = cue["reuse_source"].as_str().unwrap_or("");
+        let cue_prof = cue["profile_id"].as_str().unwrap_or("").to_string();
+        let cue_ten = cue["tension"].as_str().unwrap_or("tense").to_string();
         let job_id = cue["job_id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -3200,7 +3428,7 @@ pub fn run_episode_cloud_score_batch_with_lib(
             }
             idempotent_hits += 1;
             wav_by_cue_idx.insert(idx, (candidate.clone(), job_id.clone()));
-            succeeded.push((start_ms, target_end_ms, title.clone(), job_id.clone(), candidate, source_in_ms));
+            succeeded.push((start_ms, target_end_ms, title.clone(), job_id.clone(), candidate, source_in_ms, cue_prof.clone(), cue_ten.clone()));
             results.push(json!({
                 "job_id": job_id,
                 "title": title,
@@ -3218,7 +3446,7 @@ pub fn run_episode_cloud_score_batch_with_lib(
             if let Some((ld_wav, ld_jid)) = wav_by_cue_idx.get(&ld_idx).cloned() {
                 cluster_hits += 1;
                 idempotent_hits += 1;
-                succeeded.push((start_ms, target_end_ms, title.clone(), format!("{ld_jid}-cl{idx}"), ld_wav, source_in_ms));
+                succeeded.push((start_ms, target_end_ms, title.clone(), format!("{ld_jid}-cl{idx}"), ld_wav, source_in_ms, cue_prof.clone(), cue_ten.clone()));
                 results.push(json!({
                     "job_id": job_id,
                     "title": title,
@@ -3275,8 +3503,6 @@ pub fn run_episode_cloud_score_batch_with_lib(
         let per_cue_max = cue_cap.min((budget_cap - spent_or_reserved).max(duration_s as f64));
         let cue_series = cue["series_key"].as_str().filter(|s| !s.is_empty()).unwrap_or(&default_series_key);
         let cue_pal = cue["palette_hash"].as_str().unwrap_or("");
-        let cue_prof = cue["profile_id"].as_str().unwrap_or("");
-        let cue_ten = cue["tension"].as_str().unwrap_or("tense");
         let sub_params = json!({
             "provider": provider,
             "prompt": prompt,
@@ -3287,8 +3513,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
             "auto_import": false,
             "series_key": cue_series,
             "palette_hash": cue_pal,
-            "profile_id": cue_prof,
-            "tension": cue_ten,
+            "profile_id": cue_prof.as_str(),
+            "tension": cue_ten.as_str(),
             "title": title
         });
         match submit_scoring_job_in_dir(jobs_dir, tools, None, cfg, &sub_params) {
@@ -3317,8 +3543,8 @@ pub fn run_episode_cloud_score_batch_with_lib(
                                     job_id: job_id.clone(),
                                     series_key: cue_series.to_string(),
                                     palette_hash: cue_pal.to_string(),
-                                    profile_id: cue_prof.to_string(),
-                                    tension: cue_ten.to_string(),
+                                    profile_id: cue_prof.clone(),
+                                    tension: cue_ten.clone(),
                                     title: title.clone(),
                                     wav_path: dunce::simplified(&wav).display().to_string(),
                                     duration_ms: duration_s * 1000,
@@ -3327,7 +3553,7 @@ pub fn run_episode_cloud_score_batch_with_lib(
                             );
                         }
                         wav_by_cue_idx.insert(idx, (wav.clone(), job_id.clone()));
-                        succeeded.push((start_ms, target_end_ms, title.clone(), job_id.clone(), wav, source_in_ms));
+                        succeeded.push((start_ms, target_end_ms, title.clone(), job_id.clone(), wav, source_in_ms, cue_prof.clone(), cue_ten.clone()));
                     } else {
                         failed += 1;
                     }
@@ -3357,11 +3583,12 @@ pub fn run_episode_cloud_score_batch_with_lib(
     }
 
     let mut imported_clip_ids = Vec::new();
+    let mut align_reports: Vec<Value> = Vec::new();
     if !succeeded.is_empty() {
         succeeded.sort_by_key(|item| item.0);
         let mut new_clips = Vec::new();
         let total_ms = project.total_duration_ms();
-        for (i, (start_ms, target_end_ms, title, job_id, wav_path, req_src_in)) in succeeded.iter().enumerate() {
+        for (i, (start_ms, target_end_ms, title, job_id, wav_path, req_src_in, profile_id, tension)) in succeeded.iter().enumerate() {
             let (probed_ms, peaks) = probe_audio_file(tools, wav_path)?;
             let next_start = succeeded.get(i + 1).map_or(total_ms, |v| v.0);
             let end_ms = (*target_end_ms).min(next_start).min(total_ms);
@@ -3371,7 +3598,75 @@ pub fn run_episode_cloud_score_batch_with_lib(
             }
             let first_src_in = (*req_src_in).min(probed_ms / 3);
             let first_avail = probed_ms.saturating_sub(first_src_in);
-            if target_span <= first_avail.saturating_add(1_500) {
+            let mut aligned_single: Option<(PathBuf, u64, Vec<f32>)> = None;
+            if first_src_in == 0 && target_span >= 1_000 {
+                let target_bpm = parse_profile_tempo_midpoint(if profile_id.is_empty() {
+                    None
+                } else {
+                    Some(profile_id.as_str())
+                });
+                let free_time = matches!(
+                    profile_id.as_str(),
+                    "lament" | "quiet" | "resolve" | "epic" | "silence"
+                ) || tension == "calm";
+                let hits = collect_align_hits(project, *start_ms, target_span);
+                let aligned_wav = jobs_dir.join(format!("{batch_id}_{job_id}_aligned.wav"));
+                match super::music_align::align_music_file_to_wav(
+                    tools,
+                    wav_path,
+                    &aligned_wav,
+                    target_span,
+                    target_bpm,
+                    &hits,
+                    free_time,
+                ) {
+                    Ok(rep) => {
+                        if let Ok((a_ms, a_peaks)) = probe_audio_file(tools, &aligned_wav) {
+                            align_reports.push(json!({
+                                "job_id": job_id,
+                                "title": title,
+                                "report": rep
+                            }));
+                            aligned_single = Some((aligned_wav, a_ms, a_peaks));
+                        } else {
+                            let _ = fs::remove_file(&aligned_wav);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(&aligned_wav);
+                    }
+                }
+            }
+            if let Some((a_wav, a_ms, a_peaks)) = aligned_single {
+                let dur_ms = target_span.min(a_ms);
+                let clip_id = stable_uuid(
+                    &project.project_id,
+                    &format!("batch:{batch_id}:{job_id}:aligned:{}", project.revision),
+                );
+                imported_clip_ids.push(clip_id.clone());
+                new_clips.push(AudioClip {
+                    clip_id,
+                    track_id: "a3".to_string(),
+                    label: title.chars().take(40).collect(),
+                    path: dunce::simplified(&a_wav).display().to_string(),
+                    start_ms: *start_ms,
+                    duration_ms: dur_ms,
+                    source_in_ms: 0,
+                    source_duration_ms: a_ms,
+                    speed: 1.0,
+                    volume: 1.0,
+                    muted: false,
+                    locked: false,
+                    fade_in_ms: fade_in_ms.min(dur_ms / 4),
+                    fade_out_ms: fade_out_ms.min(dur_ms / 3),
+                    gain_points: Vec::new(),
+                    subtitle_cue_id: None,
+                    voice_name: None,
+                    provider: Some("seed_audio_1_5".to_string()),
+                    stem_origin: Some("generated".to_string()),
+                    waveform_peaks: a_peaks,
+                });
+            } else if target_span <= first_avail.saturating_add(1_500) {
                 let dur_ms = target_span.min(first_avail);
                 let clip_id = stable_uuid(
                     &project.project_id,
@@ -3397,7 +3692,7 @@ pub fn run_episode_cloud_score_batch_with_lib(
                     subtitle_cue_id: None,
                     voice_name: None,
                     provider: Some("seed_audio_1_5".to_string()),
-                    stem_origin: Some("library".to_string()),
+                    stem_origin: Some("generated".to_string()),
                     waveform_peaks: peaks,
                 });
             } else {
@@ -3456,7 +3751,7 @@ pub fn run_episode_cloud_score_batch_with_lib(
                         subtitle_cue_id: None,
                         voice_name: None,
                         provider: Some("seed_audio_1_5".to_string()),
-                        stem_origin: Some("library".to_string()),
+                        stem_origin: Some("generated".to_string()),
                         waveform_peaks: peaks.clone(),
                     });
                     if is_last {
@@ -3523,6 +3818,7 @@ pub fn run_episode_cloud_score_batch_with_lib(
         "library_hits": library_hits,
         "new_generated": new_generated,
         "imported_clip_ids": imported_clip_ids,
+        "align_reports": align_reports,
         "results": results
     }))
 }
@@ -3563,6 +3859,66 @@ pub fn list_scoring_receipts_in_dir(jobs_dir: &Path) -> Result<Value, EditorErro
 pub fn list_scoring_receipts() -> Result<Value, EditorError> {
     let dir = scoring_jobs_dir()?;
     list_scoring_receipts_in_dir(&dir)
+}
+
+fn parse_profile_tempo_midpoint(profile_id: Option<&str>) -> f64 {
+    let Some(spec) = profile_id.and_then(find_scoring_profile) else {
+        return 100.0;
+    };
+    let nums: Vec<f64> = spec
+        .tempo
+        .split('–')
+        .flat_map(|part| part.split('-'))
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .collect();
+    if nums.len() >= 2 {
+        (nums[0] + nums[1]) * 0.5
+    } else if let Some(&v) = nums.first() {
+        v
+    } else {
+        100.0
+    }
+}
+
+fn collect_align_hits(
+    project: &ProjectFile,
+    start_ms: u64,
+    duration_ms: u64,
+) -> Vec<super::music_align::AlignHit> {
+    let end_ms = start_ms.saturating_add(duration_ms);
+    let mut hits = Vec::new();
+    for m in &project.markers {
+        if m.at_ms >= start_ms && m.at_ms <= end_ms {
+            hits.push(super::music_align::AlignHit {
+                ms: (m.at_ms - start_ms) as i64,
+                kind: "marker".to_string(),
+                is_primary: true,
+            });
+        }
+    }
+    if let Some(plan) = project.score_plan.as_ref() {
+        for cue in &plan.cues {
+            if cue.start_ms > start_ms && cue.start_ms < end_ms {
+                hits.push(super::music_align::AlignHit {
+                    ms: (cue.start_ms - start_ms) as i64,
+                    kind: "turn".to_string(),
+                    is_primary: true,
+                });
+            }
+        }
+    }
+    if let Some(analysis) = project.last_analysis.as_ref() {
+        for shot in &analysis.shots {
+            if shot.start_ms > start_ms && shot.start_ms < end_ms {
+                hits.push(super::music_align::AlignHit {
+                    ms: (shot.start_ms - start_ms) as i64,
+                    kind: "hard_cut".to_string(),
+                    is_primary: false,
+                });
+            }
+        }
+    }
+    hits
 }
 
 pub fn import_scoring_job_in_dir(
@@ -3611,13 +3967,74 @@ pub fn import_scoring_job_in_dir(
     }
     let start_ms = params["start_ms"].as_u64().unwrap_or(receipt.start_ms);
     let replace_overlap = params["replace_overlap"].as_bool().unwrap_or(false);
-    let (probed_ms, peaks) = probe_audio_file(tools, &wav_path)?;
+    let align_to_hits = params["align_to_hits"].as_bool().unwrap_or(true);
+    let (mut probed_ms, mut peaks) = probe_audio_file(tools, &wav_path)?;
+    let mut effective_wav = wav_path.clone();
+    let mut align_report = None;
+    if track_id == "a3" && align_to_hits {
+        let target_duration_ms = params["target_duration_ms"]
+            .as_u64()
+            .filter(|&d| d >= 1000)
+            .unwrap_or_else(|| {
+                if receipt.duration_s > 0 {
+                    receipt.duration_s * 1000
+                } else {
+                    probed_ms
+                }
+            });
+        let target_bpm = params["target_bpm"]
+            .as_f64()
+            .filter(|b| b.is_finite() && *b >= 40.0 && *b <= 220.0)
+            .or_else(|| project.last_rhythm.as_ref().and_then(|r| r.bpm))
+            .unwrap_or_else(|| parse_profile_tempo_midpoint(receipt.profile_id.as_deref()));
+        let free_time = params["free_time"].as_bool().unwrap_or_else(|| {
+            matches!(
+                receipt.profile_id.as_deref(),
+                Some("lament" | "quiet" | "resolve" | "epic" | "silence")
+            ) || receipt.tension.as_deref() == Some("calm")
+        });
+        let hits = collect_align_hits(project, start_ms, target_duration_ms);
+        if probed_ms.saturating_add(250) < target_duration_ms || !hits.is_empty() {
+            let aligned_wav = jobs_dir.join(format!("{job_id}_aligned.wav"));
+            match super::music_align::align_music_file_to_wav(
+                tools,
+                &wav_path,
+                &aligned_wav,
+                target_duration_ms,
+                target_bpm,
+                &hits,
+                free_time,
+            ) {
+                Ok(rep) => {
+                    if rep.extended
+                        || rep.tempo_adjusted
+                        || rep.shift_ms != 0
+                        || rep.tail_rest_ms > 0
+                    {
+                        if let Ok((a_ms, a_peaks)) = probe_audio_file(tools, &aligned_wav) {
+                            probed_ms = a_ms;
+                            peaks = a_peaks;
+                            effective_wav = aligned_wav;
+                        } else {
+                            let _ = fs::remove_file(&aligned_wav);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&aligned_wav);
+                    }
+                    align_report = Some(rep);
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&aligned_wav);
+                }
+            }
+        }
+    }
     let clip_id = stable_uuid(
         &project.project_id,
         &format!("seed:{job_id}:{}", project.revision),
     );
     let label = format!("AI配乐 · {}", &job_id[..8]);
-    let clean_wav = dunce::simplified(&wav_path).display().to_string();
+    let clean_wav = dunce::simplified(&effective_wav).display().to_string();
 
     if replace_overlap {
         let import_end = start_ms.saturating_add(probed_ms);
@@ -3650,7 +4067,7 @@ pub fn import_scoring_job_in_dir(
             subtitle_cue_id: None,
             voice_name: None,
             provider: Some("seed_audio_1_5".to_string()),
-            stem_origin: Some("library".to_string()),
+            stem_origin: Some("generated".to_string()),
             waveform_peaks: peaks,
         });
         project.touch();
@@ -3669,7 +4086,7 @@ pub fn import_scoring_job_in_dir(
                 subtitle_cue_id: None,
                 voice_name: None,
                 provider: Some("seed_audio_1_5".to_string()),
-                stem_origin: Some("library".to_string()),
+                stem_origin: Some("generated".to_string()),
             },
         )?;
 
@@ -3695,6 +4112,7 @@ pub fn import_scoring_job_in_dir(
     Ok(json!({
         "revision": project.revision,
         "replace_overlap": replace_overlap,
+        "align_report": align_report,
         "clip": inserted_clone,
         "receipt": public_receipt_json(&receipt)
     }))
@@ -3826,7 +4244,7 @@ fn concat_wav_chunks(
     Ok(())
 }
 
-fn render_original_v1_wav(
+pub(super) fn render_original_v1_wav(
     tools: &FfmpegTools,
     project: &ProjectFile,
     out_wav: &Path,
@@ -4399,7 +4817,7 @@ mod tests {
 
     #[test]
     fn profile_guardrail_promotes_threat_and_softens_release() {
-        assert_eq!(SCORING_PROFILES.len(), 12);
+        assert_eq!(scoring_profiles().len(), 12);
         let (threat_prof, threat_level, _) =
             resolve_scoring_profile(Some("daily"), "街头闲逛时突然持刀逼近对峙", None);
         assert_eq!(threat_prof.id, "standoff");
@@ -5314,5 +5732,298 @@ mod tests {
         assert_eq!(sp.cues[1].local_music_path.as_deref(), Some("/tmp/bgm.mp3"));
         assert_eq!(sp.cues[1].music_in_ms, 1200);
         assert_eq!(sp.cues[1].local_source.as_deref(), Some("local_library"));
+    }
+
+    #[test]
+    fn score_rules_enc_decrypts_and_matches_profiles() {
+        let rules = score_rules();
+        assert_eq!(rules.schema_version, 1);
+        assert_eq!(rules.profiles.len(), scoring_profiles().len());
+        for (rule_p, static_p) in rules.profiles.iter().zip(scoring_profiles().iter()) {
+            assert_eq!(rule_p.id, static_p.id);
+            assert_eq!(rule_p.name, static_p.name);
+            assert_eq!(rule_p.tempo, static_p.tempo);
+            assert!(!rule_p.canonical_mood_role.is_empty());
+        }
+    }
+
+    #[test]
+    fn cue_arrangement_routes_by_genre_without_leaking_guofeng() {
+        let forbidden = ["古琴", "中胡", "低笙", "大阮", "琵琶", "云锣", "堂鼓"];
+        let modern_styles = [
+            "现代影视短剧原声配乐（纯器乐无歌声）",
+            "都市甜宠恋爱",
+            "科幻赛博动作",
+            "美剧管弦悬疑",
+            "爵士蓝调推理",
+            "摇滚金属热血",
+        ];
+        for style in modern_styles {
+            for profile in scoring_profiles() {
+                let (voices, line) = resolve_cue_arrangement(style, profile.id);
+                for inst in forbidden {
+                    assert!(
+                        !voices.contains(inst) && !line.contains(inst),
+                        "style={style} profile={} unexpectedly contained {inst}: {line}",
+                        profile.id
+                    );
+                }
+            }
+        }
+        let (_, gf_line) = resolve_cue_arrangement("古风武侠", "chase");
+        assert!(gf_line.contains("大阮") || gf_line.contains("琵琶") || gf_line.contains("中胡"));
+    }
+
+    #[test]
+    fn cue_sheet_and_episode_plan_apply_arrangement_contrast_and_anti_fragment() {
+        let mut proj = crate::editor_core::model::init_project_from_media(
+            Some("现代都市悬疑".into()),
+            crate::editor_core::model::MediaAsset {
+                media_id: "m_p0".into(),
+                path: "/tmp/p0.mp4".into(),
+                duration_ms: 45_000,
+                width: 1280,
+                height: 720,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 1024,
+                sha256_prefix: "p0".into(),
+                preview: None,
+            },
+        );
+        let sheet = build_project_cue_sheet(
+            &proj,
+            &json!({"style": "现代都市原声", "profile": "standoff", "start_ms": 0, "end_ms": 20_000}),
+        )
+        .unwrap();
+        let prompt = sheet["prompt_text"].as_str().unwrap();
+        assert!(!prompt.contains("低笙") && !prompt.contains("古琴"));
+        assert!(prompt.contains("开场克制"));
+
+        proj.script_context = Some(crate::editor_core::script_context::ScriptContext {
+            source_name: "p0-test".into(),
+            analysis_source: "codex".into(),
+            synopsis: "都市悬疑测试".into(),
+            episode_arc: "先日常后突袭再短尾".into(),
+            edit_genre: "suspense".into(),
+            recommended_pack: crate::editor_core::styles::pack_codes()[0].to_string(),
+            era: "现代".into(),
+            genre: "都市悬疑".into(),
+            style: "现代冷峻".into(),
+            tone: "克制".into(),
+            palette: "钢琴与大提琴".into(),
+            pace: "natural".into(),
+            characters: vec![],
+            cast: vec![],
+            scenes: vec![
+                crate::editor_core::script_context::ScriptScene {
+                    position: 0,
+                    scene_position: None,
+                    cue_id: None,
+                    title: "日常对话".into(),
+                    mood: "日常".into(),
+                    direction: Some(crate::editor_core::script_context::SceneDirection {
+                        beat: "开场".into(),
+                        intent: "交代关系".into(),
+                        edit_hint: "稳剪".into(),
+                        pace: "natural".into(),
+                        preserve_pause: false,
+                        music_profile: "daily".into(),
+                        intensity: 40,
+                        music_reason: "轻松开场".into(),
+                    }),
+                },
+                crate::editor_core::script_context::ScriptScene {
+                    position: 3333,
+                    scene_position: None,
+                    cue_id: None,
+                    title: "突发遇袭".into(),
+                    mood: "突袭".into(),
+                    direction: Some(crate::editor_core::script_context::SceneDirection {
+                        beat: "反转".into(),
+                        intent: "制造惊吓".into(),
+                        edit_hint: "紧切".into(),
+                        pace: "fast".into(),
+                        preserve_pause: false,
+                        music_profile: "ambush".into(),
+                        intensity: 90,
+                        music_reason: "突然袭击".into(),
+                    }),
+                },
+                crate::editor_core::script_context::ScriptScene {
+                    position: 8444,
+                    scene_position: None,
+                    cue_id: None,
+                    title: "短留白".into(),
+                    mood: "留白".into(),
+                    direction: Some(crate::editor_core::script_context::SceneDirection {
+                        beat: "喘息".into(),
+                        intent: "原声".into(),
+                        edit_hint: "留白".into(),
+                        pace: "calm".into(),
+                        preserve_pause: true,
+                        music_profile: "silence".into(),
+                        intensity: 0,
+                        music_reason: "保留原声".into(),
+                    }),
+                },
+                crate::editor_core::script_context::ScriptScene {
+                    position: 9333,
+                    scene_position: None,
+                    cue_id: None,
+                    title: "碎尾段".into(),
+                    mood: "悬疑".into(),
+                    direction: Some(crate::editor_core::script_context::SceneDirection {
+                        beat: "尾".into(),
+                        intent: "收束".into(),
+                        edit_hint: "收".into(),
+                        pace: "calm".into(),
+                        preserve_pause: false,
+                        music_profile: "suspense".into(),
+                        intensity: 50,
+                        music_reason: "只有3秒".into(),
+                    }),
+                },
+            ],
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = plan_episode_cloud_score_with_lib(
+            tmp.path(),
+            None,
+            &proj,
+            &ScoringConfig::default(),
+            &json!({"provider": "huimeng_cloud", "reuse_mode": "fresh"}),
+            Some(HuimengCloudScoreStatus {
+                available: true,
+                base_url: "https://example.invalid".into(),
+                has_api_key: true,
+                auth_source: "test".into(),
+                account_username: Some("u".into()),
+                mode_name: Some("Seed".into()),
+                min_seconds: 2,
+                max_seconds: 30,
+                credits_per_second: Some(1.0),
+                max_prompt_chars: 3000,
+                message: String::new(),
+            }),
+        )
+        .unwrap();
+        let cues = plan["cues"].as_array().unwrap();
+        let adds: Vec<&Value> = cues.iter().filter(|c| c["action"] == "add").collect();
+        assert_eq!(adds.len(), 2, "3秒留白后碎尾段应并入留白：{cues:?}");
+        assert_eq!(adds[0]["cut_tail"], true);
+        assert_eq!(adds[1]["transition"], "break");
+        let p0 = adds[0]["prompt_text"].as_str().unwrap();
+        let p1 = adds[1]["prompt_text"].as_str().unwrap();
+        assert!(!p0.contains("适合同场无缝衔接延展。"));
+        assert!(!p0.contains("古琴") && !p1.contains("琵琶"));
+        assert!(p1.contains("打戏去旋律化"));
+        assert!(p1.contains("纯器乐背景音乐"), "p1 lost header: {p1}");
+        assert!(p1.contains("主题："), "p1 lost palette theme: {p1}");
+        assert!(p1.contains("本段剧情：突发遇袭"), "p1 lost scene title: {p1}");
+        assert!(p1.contains("影视合奏配器："), "p1 lost arrangement marker: {p1}");
+        assert!(p1.contains("暗色低音骤入"), "p1 missing ambush colour phrase: {p1}");
+    }
+
+    #[test]
+    fn import_scoring_job_aligns_short_take_and_extracts_reference_bpm() {
+        let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let sr = 44_100usize;
+        let len = sr * 24 / 10; // 2.4s @ 120 BPM (500ms period)
+        let mut samples = vec![0.0_f32; len];
+        for beat in 0..5 {
+            let start = beat * sr / 2;
+            let burst = (sr * 35) / 1000;
+            for k in 0..burst {
+                if start + k >= len {
+                    break;
+                }
+                let env = (1.0 - (k as f32 / burst as f32)).powi(2);
+                let t = k as f32 / sr as f32;
+                samples[start + k] = 0.65 * env * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+            }
+        }
+        let job_id = "align_e2e_job_01";
+        let wav_path = dir.path().join(format!("{job_id}.wav"));
+        super::super::separation::write_pcm16_stereo_wav(&wav_path, &samples, &samples).unwrap();
+
+        let receipt = ScoringJobReceipt {
+            job_id: job_id.into(),
+            provider: "seed_audio_1_5".into(),
+            model: "test".into(),
+            status: "done".into(),
+            fingerprint: "fp_align_test".into(),
+            prompt_preview: "test".into(),
+            start_ms: 0,
+            duration_s: 4,
+            upstream_id: None,
+            log_id: None,
+            download_url: None,
+            output_wav_path: Some(wav_path.display().to_string()),
+            imported_clip_id: None,
+            message: None,
+            series_key: None,
+            palette_hash: None,
+            profile_id: Some("suspense".into()),
+            tension: Some("tense".into()),
+            title: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        write_receipt_atomic(&dir.path().join(format!("{job_id}.json")), &receipt).unwrap();
+
+        let asset = MediaAsset {
+            media_id: "m_align".into(),
+            path: "/tmp/align_demo.mp4".into(),
+            duration_ms: 6000,
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_audio: true,
+            size_bytes: 1000,
+            sha256_prefix: "deadbeef".into(),
+            preview: None,
+        };
+        let mut proj = init_project_from_media(Some("AlignTest".into()), asset);
+        proj.markers.push(TimelineMarker {
+            marker_id: "mk1".into(),
+            at_ms: 1000,
+            label: "转折点".into(),
+            color: "#f59e0b".into(),
+        });
+
+        let cue_sheet = build_project_cue_sheet(
+            &proj,
+            &json!({
+                "duration_s": 5,
+                "reference_music_path": wav_path.display().to_string(),
+            }),
+        )
+        .unwrap();
+        let ref_bpm = cue_sheet["reference_bpm"]
+            .as_f64()
+            .expect("expected reference_bpm extracted");
+        assert!(
+            (ref_bpm - 120.0).abs() <= 6.0,
+            "expected reference_bpm near 120, got {ref_bpm}"
+        );
+
+        let res = import_scoring_job_in_dir(
+            dir.path(),
+            &tools,
+            &mut proj,
+            &json!({ "job_id": job_id, "track_id": "a3", "target_bpm": 120.0 }),
+        )
+        .unwrap();
+        assert!(wav_path.is_file(), "original wav must remain untouched");
+        assert_eq!(res["align_report"]["extended"], true);
+        let clip_dur = res["clip"]["duration_ms"].as_u64().unwrap();
+        assert!(
+            (3400..=4300).contains(&clip_dur),
+            "expected aligned clip duration near 4000ms, got {clip_dur}"
+        );
     }
 }

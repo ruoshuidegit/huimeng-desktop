@@ -8,7 +8,7 @@ use super::{
         push_project_snapshot, stable_uuid, AudioClip, EditorError, ProjectFile, MAX_TRACK_CLIPS,
     },
     rhythm::{detect_pcm_onsets, fit_comb_tempo_candidates},
-    scoring::{ScoringProfileSpec, SCORING_PROFILES},
+    scoring::{scoring_profiles, ScoringProfileSpec},
 };
 use serde_json::{json, Value};
 use std::{
@@ -225,10 +225,11 @@ const SILENCE: ScoringProfileSpec = ScoringProfileSpec {
 };
 
 pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
+    let profiles = scoring_profiles();
     // 剧本已明确人物潜台词与听觉意图，直接使用经用户核对的类别与能量，不二次猜词。
     if let Some(scene) = super::script_context::current(p).and_then(|s| s.scene_at(p, start)) {
         if let Some(direction) = &scene.direction {
-            let profile = SCORING_PROFILES
+            let profile = profiles
                 .iter()
                 .find(|v| v.id == direction.music_profile)
                 .unwrap_or(&SILENCE);
@@ -236,18 +237,18 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
                 profile,
                 intensity: f64::from(direction.intensity) / 100.,
                 feeling: scene.mood.clone(),
-                evidence: format!("Codex 剧本 · {} · {}", scene.title, direction.music_reason),
+                evidence: format!("剧本 · {} · {}", scene.title, direction.music_reason),
             };
         }
     }
     // 无剧本时沿用素材模式；这里不读取任何剧本文本。
-    let mut weights = vec![0u32; SCORING_PROFILES.len()];
+    let mut weights = vec![0u32; profiles.len()];
     let mut evidence = vec![];
     let mut emphasis = 0;
     let mut line_count = 0;
     let mut add = |raw: &str, weight: u32| {
         let text = raw.to_lowercase();
-        for (i, profile) in SCORING_PROFILES.iter().enumerate() {
+        for (i, profile) in profiles.iter().enumerate() {
             weights[i] += relevance(&text, profile) * weight;
         }
     };
@@ -322,7 +323,7 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
         add("激动", 1);
     }
     if weights.iter().all(|v| *v == 0) && line_count == 0 && !marker && !overlay {
-        for (i, profile) in SCORING_PROFILES.iter().enumerate() {
+        for (i, profile) in profiles.iter().enumerate() {
             weights[i] = relevance(&p.name, profile);
         }
         if weights.iter().any(|v| *v > 0) {
@@ -346,12 +347,12 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
             "resolve"
         };
         evidence.push("叙事位置推进".to_string());
-        SCORING_PROFILES
+        profiles
             .iter()
             .position(|sp| sp.id == preferred)
-            .unwrap_or(SCORING_PROFILES.len() - 1)
+            .unwrap_or(profiles.len() - 1)
     } else {
-        SCORING_PROFILES.len() - 1
+        profiles.len() - 1
     };
     let index = weights
         .iter()
@@ -360,7 +361,7 @@ pub fn infer(p: &ProjectFile, start: u64, end: u64) -> Mood {
         .max_by_key(|(_, v)| **v)
         .map(|(idx, _)| idx)
         .unwrap_or(fallback_idx);
-    let profile = &SCORING_PROFILES[index];
+    let profile = &profiles[index];
     let energy: f64 = match profile.id {
         "lament" | "quiet" => 0.19,
         "suspense" | "vigilance" => 0.36,

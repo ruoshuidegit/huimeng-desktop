@@ -719,6 +719,41 @@ pub fn parse_freeze_intervals(stderr: &str, duration_ms: u64) -> Vec<(u64, u64)>
     intervals
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoudnormStats {
+    pub input_i: f64,
+    pub input_tp: f64,
+    pub input_lra: f64,
+    pub input_thresh: f64,
+    pub target_offset: f64,
+}
+
+/// 解析 FFmpeg `loudnorm=print_format=json` 测量结果；静音（<= -60 LUFS）或非有限值返回 None。
+pub fn parse_loudnorm_stats(stderr: &str) -> Option<LoudnormStats> {
+    let start_idx = stderr.rfind('{')?;
+    let end_rel = stderr[start_idx..].find('}')?;
+    let candidate = &stderr[start_idx..=start_idx + end_rel];
+    let val = serde_json::from_str::<serde_json::Value>(candidate).ok()?;
+    let read = |key: &str| -> Option<f64> {
+        val[key]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| val[key].as_f64())
+            .filter(|v| v.is_finite())
+    };
+    let input_i = read("input_i")?;
+    if input_i <= -60.0 {
+        return None;
+    }
+    Some(LoudnormStats {
+        input_i,
+        input_tp: read("input_tp")?,
+        input_lra: read("input_lra")?,
+        input_thresh: read("input_thresh")?,
+        target_offset: read("target_offset")?,
+    })
+}
+
 pub fn parse_silence_and_loudnorm(
     stderr: &str,
     duration_ms: u64,

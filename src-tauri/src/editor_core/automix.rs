@@ -775,7 +775,7 @@ pub fn calibrate_cue_sfx_gain(
 
 /// P1-C: 强制 A3 BGM 片段 0ms 重叠、独立 500–800ms 淡入淡出及基础推子下限保护。
 pub fn enforce_bgm_seamless_non_overlap(
-    clips: &mut [super::model::AudioClip],
+    clips: &mut Vec<super::model::AudioClip>,
     mix: &super::model::AudioMixSettings,
 ) {
     if mix.bgm_seamless_non_overlap != Some(true) {
@@ -799,6 +799,7 @@ pub fn enforce_bgm_seamless_non_overlap(
             .then_with(|| clips[a].clip_id.cmp(&clips[b].clip_id))
     });
 
+    let mut dropped = std::collections::HashSet::new();
     let mut prev_idx: Option<usize> = None;
     for idx in idxs {
         let cur_start = clips[idx].start_ms;
@@ -818,10 +819,20 @@ pub fn enforce_bgm_seamless_non_overlap(
                 } else {
                     let shift = prev_end.saturating_sub(cur_start);
                     let speed = clips[idx].speed.max(0.25);
+                    let next_src_in = clips[idx]
+                        .source_in_ms
+                        .saturating_add((shift as f64 * speed).round() as u64);
+                    let occluded = shift >= clips[idx].duration_ms
+                        || clips[idx].duration_ms.saturating_sub(shift) < 100
+                        || (clips[idx].source_duration_ms > 0
+                            && next_src_in >= clips[idx].source_duration_ms);
+                    if occluded {
+                        dropped.insert(idx);
+                        continue;
+                    }
                     clips[idx].start_ms = prev_end;
-                    clips[idx].source_in_ms =
-                        clips[idx].source_in_ms.saturating_add((shift as f64 * speed).round() as u64);
-                    clips[idx].duration_ms = clips[idx].duration_ms.saturating_sub(shift).max(100);
+                    clips[idx].source_in_ms = next_src_in;
+                    clips[idx].duration_ms = clips[idx].duration_ms.saturating_sub(shift);
                 }
             }
         }
@@ -832,6 +843,14 @@ pub fn enforce_bgm_seamless_non_overlap(
             pt.level = pt.level.max(floor_lin);
         }
         prev_idx = Some(idx);
+    }
+    if !dropped.is_empty() {
+        let mut i = 0usize;
+        clips.retain(|_| {
+            let keep = !dropped.contains(&i);
+            i += 1;
+            keep
+        });
     }
 }
 

@@ -110,6 +110,10 @@ pub struct VerifiedReport {
     pub planned_picture_spans: Vec<PlannedPictureSpan>,
     pub subtitle_boundary_issues: Vec<Issue>,
     pub mono_phase_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hf_hiss_p10_dbfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_hiss_warning: Option<String>,
     pub triage_summary: TriageSummary,
     pub passed: bool,
     pub stages_completed: Vec<String>,
@@ -145,44 +149,50 @@ pub fn plan_cut_isolated_segments(project: &ProjectFile) -> Vec<FinishSegmentPla
     }
 
     let mut segments = Vec::new();
-    let mut cursor = 0u64;
+    let frame_at = |ms: u64| ((ms as f64) * fps / 1000.0).round() as u64;
+    let ms_of_frame = |f: u64| (f as f64 * 1000.0 / fps).round() as u64;
+    let mut cursor_frames = 0u64;
     let mut raw_cursor = 0u64;
     for (idx, clip) in ordered.iter().enumerate() {
         if clip.start_ms > raw_cursor {
-            let gap_ms = clip.start_ms - raw_cursor;
+            let gap_frames = frame_at(clip.start_ms).saturating_sub(frame_at(raw_cursor)).max(1);
+            let s_ms = ms_of_frame(cursor_frames);
+            cursor_frames = cursor_frames.saturating_add(gap_frames);
             segments.push(FinishSegmentPlan {
                 index: segments.len(),
-                start_ms: cursor,
-                end_ms: cursor.saturating_add(gap_ms),
+                start_ms: s_ms,
+                end_ms: ms_of_frame(cursor_frames),
                 kind: "planned_black".into(),
                 allow_interpolate: false,
                 clip_id: None,
             });
-            cursor = cursor.saturating_add(gap_ms);
         }
-        let dur_ms = clip.duration_ms.max(1);
+        let dur_frames = frame_at(clip.end_ms()).saturating_sub(frame_at(clip.start_ms)).max(1);
+        let s_ms = ms_of_frame(cursor_frames);
+        cursor_frames = cursor_frames.saturating_add(dur_frames);
         segments.push(FinishSegmentPlan {
             index: segments.len(),
-            start_ms: cursor,
-            end_ms: cursor.saturating_add(dur_ms),
+            start_ms: s_ms,
+            end_ms: ms_of_frame(cursor_frames),
             kind: "clip".into(),
             allow_interpolate: true,
             clip_id: Some(clip.clip_id.clone()),
         });
-        cursor = cursor.saturating_add(dur_ms);
         raw_cursor = clip.end_ms().max(raw_cursor);
 
         if let Some(&b_ms) = jump_after.get(&idx) {
             if b_ms > 0 {
+                let b_frames = ((b_ms as f64) * fps / 1000.0).round().max(1.0) as u64;
+                let s_ms = ms_of_frame(cursor_frames);
+                cursor_frames = cursor_frames.saturating_add(b_frames);
                 segments.push(FinishSegmentPlan {
                     index: segments.len(),
-                    start_ms: cursor,
-                    end_ms: cursor.saturating_add(b_ms),
+                    start_ms: s_ms,
+                    end_ms: ms_of_frame(cursor_frames),
                     kind: "planned_black".into(),
                     allow_interpolate: false,
                     clip_id: None,
                 });
-                cursor = cursor.saturating_add(b_ms);
             }
         }
     }
@@ -191,17 +201,16 @@ pub fn plan_cut_isolated_segments(project: &ProjectFile) -> Vec<FinishSegmentPla
         let freeze_frames = ((ep.freeze_duration_ms.clamp(200, 3000) as f64) * fps / 1000.0)
             .round()
             .max(1.0) as u64;
-        let freeze_ms = (freeze_frames as f64 * 1000.0 / fps).round() as u64;
-        if freeze_ms > 0 {
-            segments.push(FinishSegmentPlan {
-                index: segments.len(),
-                start_ms: cursor,
-                end_ms: cursor.saturating_add(freeze_ms),
-                kind: "planned_freeze".into(),
-                allow_interpolate: false,
-                clip_id: None,
-            });
-        }
+        let s_ms = ms_of_frame(cursor_frames);
+        cursor_frames = cursor_frames.saturating_add(freeze_frames);
+        segments.push(FinishSegmentPlan {
+            index: segments.len(),
+            start_ms: s_ms,
+            end_ms: ms_of_frame(cursor_frames),
+            kind: "planned_freeze".into(),
+            allow_interpolate: false,
+            clip_id: None,
+        });
     }
     segments
 }
@@ -283,9 +292,11 @@ pub fn run_post_finish(
         fs::create_dir_all(parent)
             .map_err(|err| EditorError::io_error(format!("创建精修输出目录失败: {err}")))?;
     }
-    let stage_dir = work_dir.join(format!("post_finish_{}", uuid::Uuid::new_v4().simple()));
-    fs::create_dir_all(&stage_dir)
+    let stage_temp = tempfile::Builder::new()
+        .prefix("post_finish_")
+        .tempdir_in(work_dir)
         .map_err(|err| EditorError::io_error(format!("创建精修临时目录失败: {err}")))?;
+    let stage_dir = stage_temp.path().to_path_buf();
 
     let target_lufs = config.target_lufs.unwrap_or(project.target_lufs);
     let clean_master = stage_dir.join("clean_master.mp4");
@@ -345,7 +356,6 @@ pub fn run_post_finish(
         }
     });
     if let Err(err) = finish_attempt {
-        let _ = fs::remove_dir_all(&stage_dir);
         return Err(EditorError::io_error(format!("切点隔离精修失败: {err}")));
     }
     stages_completed.push("cut_isolated_finish".into());
@@ -371,14 +381,20 @@ pub fn run_post_finish(
     let duration_ok = probed.duration_ms.abs_diff(expected_duration_ms) <= tolerance_ms;
     let fps_ok = (probed.fps - config.target_fps).abs() <= 0.6;
     let subtitle_boundary_issues = audit_subtitle_cut_boundaries(project);
-    let mono_phase_warnings = if probed.has_audio {
-        shot_sound::scan_file_mono_phase(tools, &clean_out)
+    let audio_qc = if probed.has_audio {
+        shot_sound::scan_file_audio_qc(tools, &clean_out)
     } else {
-        Vec::new()
+        shot_sound::AudioQcScan::default()
     };
+    let mono_phase_warnings = audio_qc.mono_phase_warnings;
+    let quiet_hf_hiss_p10_dbfs = audio_qc.quiet_hf_hiss_p10_dbfs;
+    let hf_hiss_warning = audio_qc.hf_hiss_warning;
     let mut all_issues = subtitle_boundary_issues.clone();
     for warn in &mono_phase_warnings {
         all_issues.push(Issue::new("mono_phase_cancellation", 0, probed.duration_ms, warn.clone(), false));
+    }
+    if let Some(ref warn) = hf_hiss_warning {
+        all_issues.push(Issue::new("quiet_hf_hiss", 0, probed.duration_ms, warn.clone(), false));
     }
     let triage_summary = summarize_triage(&all_issues);
     let has_cut_error = subtitle_boundary_issues
@@ -423,6 +439,8 @@ pub fn run_post_finish(
         planned_picture_spans: project.planned_picture_spans(),
         subtitle_boundary_issues,
         mono_phase_warnings,
+        quiet_hf_hiss_p10_dbfs,
+        hf_hiss_warning,
         triage_summary,
         passed,
         stages_completed,
@@ -435,7 +453,6 @@ pub fn run_post_finish(
             .map_err(|e| EditorError::io_error(format!("写入 verified.json 失败: {e}")))?;
     }
 
-    let _ = fs::remove_dir_all(&stage_dir);
     Ok(report)
 }
 

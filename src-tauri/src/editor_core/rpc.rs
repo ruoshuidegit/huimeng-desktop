@@ -239,8 +239,15 @@ pub fn execute_headless(
     let mut project = load_project(&proj_path)?;
     let result = execute_on_loaded_project(method, params, &mut project, &proj_path)?;
     let is_dry_run = params["dry_run"].as_bool() == Some(true);
-    let skip_save = matches!(method, "project.inspect" | "score.cue_sheet" | "score.auto_plan" | "score.bank" | "music.plan")
-        || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"));
+    let skip_save = matches!(
+        method,
+        "project.inspect"
+            | "score.cue_sheet"
+            | "score.auto_plan"
+            | "score.bank"
+            | "music.plan"
+            | "score.separate_local_status"
+    ) || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"));
     if !skip_save {
         save_project_atomic(&proj_path, &project)?;
     }
@@ -627,6 +634,43 @@ pub fn execute_on_loaded_project(
             if let Some(floor) = params["bgm_floor_db"].as_f64() {
                 project.audio_mix.bgm_floor_db = Some(floor.clamp(-18.0, -2.0));
             }
+            if params.get("audio_finish_preset").is_some() {
+                let raw = match &params["audio_finish_preset"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(s.as_str()),
+                    _ => {
+                        return Err(EditorError::invalid_input(
+                            "audio_finish_preset 必须为字符串或 null",
+                        ))
+                    }
+                };
+                project.audio_mix.audio_finish_preset =
+                    super::audio_finish::parse_preset_param(raw)?;
+            }
+            if params.get("dialogue_space_filter").is_some() {
+                let raw = match &params["dialogue_space_filter"] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(s.as_str()),
+                    _ => {
+                        return Err(EditorError::invalid_input(
+                            "dialogue_space_filter 必须为字符串或 null",
+                        ))
+                    }
+                };
+                project.audio_mix.dialogue_space_filter =
+                    super::audio_finish::parse_space_filter_param(raw)?;
+            }
+            if params.get("ambient_bed_lpf_hz").is_some() {
+                project.audio_mix.ambient_bed_lpf_hz = match &params["ambient_bed_lpf_hz"] {
+                    serde_json::Value::Null => None,
+                    v => {
+                        let hz = v.as_u64().ok_or_else(|| {
+                            EditorError::invalid_input("ambient_bed_lpf_hz 必须为整数或 null")
+                        })?;
+                        Some((hz as u32).clamp(480, 1000))
+                    }
+                };
+            }
             if project.audio_mix.bgm_seamless_non_overlap == Some(true) {
                 automix::enforce_bgm_seamless_non_overlap(&mut project.audio_clips, &project.audio_mix);
             }
@@ -975,6 +1019,7 @@ pub fn execute_on_loaded_project(
                 return Err(EditorError::locked_target("片段已锁定，请先解锁再删除"));
             }
             let label = vtrack.clips[pos].label.clone();
+            let prev_clip_id = (pos > 0).then(|| vtrack.clips[pos - 1].clip_id.clone());
             push_project_snapshot(project, format!("删除视频片段 {label}"));
             if let Some(vt) = project.primary_video_track_mut() {
                 vt.clips.remove(pos);
@@ -984,6 +1029,19 @@ pub fn execute_on_loaded_project(
                     cursor = cursor.saturating_add(c.duration_ms);
                 }
             }
+            let remaining_len = project.primary_video_track().map_or(0, |t| t.clips.len());
+            project.time_jumps.retain_mut(|tj| {
+                if tj.after_clip_id == clip_id {
+                    if pos < remaining_len {
+                        if let Some(ref prev_id) = prev_clip_id {
+                            tj.after_clip_id = prev_id.clone();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                true
+            });
             project.revision = project.revision.saturating_add(1);
             project.touch();
             Ok(json!({ "revision": project.revision, "removed_clip_id": clip_id, "total_duration_ms": project.total_duration_ms() }))
@@ -1472,6 +1530,11 @@ pub fn execute_on_loaded_project(
         "score.separate" => {
             let tools = resolve_ffmpeg_tools()?;
             scoring::separate_project_audio(&tools, project, &work_dir, params)
+        }
+        "score.separate_local_status" => Ok(super::separation::mrx_model_status()),
+        "score.separate_local" => {
+            let tools = resolve_ffmpeg_tools()?;
+            super::separation::separate_project_audio_local(&tools, project, &work_dir, params)
         }
         "export.stems" => {
             let tools = resolve_ffmpeg_tools()?;

@@ -54,7 +54,7 @@ fn object(fields: Value) -> Value {
 fn schema() -> Value {
     let text = json!({"type":"string"});
     let pace = json!({"type":"string", "enum":["fast","natural","calm"]});
-    let mut profiles: Vec<_> = super::scoring::SCORING_PROFILES
+    let mut profiles: Vec<_> = super::scoring::scoring_profiles()
         .iter()
         .map(|p| p.id)
         .collect();
@@ -81,7 +81,7 @@ fn schema() -> Value {
 
 fn instruction(lines: &[&str]) -> String {
     // 本机开放模式仅保留通用结构化分析指令，商业导演与配乐监制增强 Prompt 仅托管在云端。
-    let profiles: Vec<_> = super::scoring::SCORING_PROFILES
+    let profiles: Vec<_> = super::scoring::scoring_profiles()
         .iter()
         .map(|p| p.id)
         .collect();
@@ -157,11 +157,15 @@ fn convert(
     lines: &[&str],
     name: &str,
     answer: Answer,
+    analysis_source: &str,
 ) -> Result<ScriptContext, EditorError> {
+    let is_cloud = analysis_source == "cloud";
     if answer.scenes.is_empty() {
-        return Err(EditorError::invalid_input(
-            "Codex 没有识别到有效剧情，请检查本集剧本后重试",
-        ));
+        return Err(EditorError::invalid_input(if is_cloud {
+            "云端剧本定调未识别到有效剧情，请检查本集剧本后重试"
+        } else {
+            "Codex 没有识别到有效剧情，请检查本集剧本后重试"
+        }));
     }
     let mut offsets = vec![0usize];
     for line in lines {
@@ -172,9 +176,11 @@ fn convert(
         || starts.iter().any(|&i| i == 0 || i > lines.len())
         || starts.windows(2).any(|w| w[0] >= w[1])
     {
-        return Err(EditorError::invalid_input(
-            "Codex 返回的分场行号与正文不符，请重新分析",
-        ));
+        return Err(EditorError::invalid_input(if is_cloud {
+            "云端返回的分场行号与正文不符，请重新分析"
+        } else {
+            "Codex 返回的分场行号与正文不符，请重新分析"
+        }));
     }
     let cues = cue_index(p);
     let mut scenes = Vec::new();
@@ -212,7 +218,7 @@ fn convert(
     let profile = answer.project_profile;
     let ctx = ScriptContext {
         source_name: name.chars().take(128).collect(),
-        analysis_source: "codex".into(),
+        analysis_source: analysis_source.into(),
         genre: profile.genre,
         era: profile.era,
         style: profile.style,
@@ -255,7 +261,9 @@ pub(crate) fn analyze_active(
         return Err(changed());
     }
     let lines = prepare(raw)?;
-    let answer: Answer = if super::cloud::has_desktop_device_session() || cfg!(feature = "commercial-gui") {
+    let use_cloud = super::cloud::has_desktop_device_session() || cfg!(feature = "commercial-gui");
+    let analysis_source = if use_cloud { "cloud" } else { "codex" };
+    let answer: Answer = if use_cloud {
         let req_id = uuid::Uuid::new_v4().simple().to_string();
         let resp = super::cloud::cloud_signed_post_json_sync(
             "/api/v1/desktop/editor/script-analyze",
@@ -305,7 +313,7 @@ pub(crate) fn analyze_active(
     {
         return Err(changed());
     }
-    convert(&project, &lines, name, answer)
+    convert(&project, &lines, name, answer, analysis_source)
 }
 
 #[cfg(test)]
@@ -371,6 +379,7 @@ pub(super) mod tests {
             &LINES,
             "剧本.txt",
             serde_json::from_value(answer()).unwrap(),
+            "codex",
         )
         .unwrap()
     }
@@ -408,12 +417,12 @@ pub(super) mod tests {
         ] {
             let mut a = answer();
             a["scenes"][0]["direction"][k] = v;
-            assert!(convert(&p, &LINES, "input", serde_json::from_value(a).unwrap()).is_err());
+            assert!(convert(&p, &LINES, "input", serde_json::from_value(a).unwrap(), "cloud").is_err());
         }
         for line in [0, 1, 5] {
             let mut a = answer();
             a["scenes"][1]["start_line"] = json!(line);
-            assert!(convert(&p, &LINES, "input", serde_json::from_value(a).unwrap()).is_err());
+            assert!(convert(&p, &LINES, "input", serde_json::from_value(a).unwrap(), "cloud").is_err());
         }
         assert!(p.script_context.is_none());
     }

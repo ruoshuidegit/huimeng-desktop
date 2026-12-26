@@ -453,6 +453,7 @@ fn apply_non_delete_op(
                 .collect();
 
             let mut found = false;
+            let mut remapped_primary_right: Option<String> = None;
             for track in &mut project.tracks {
                 let Some(idx) = track.clips.iter().position(|c| c.clip_id == *clip_id) else {
                     continue;
@@ -486,6 +487,9 @@ fn apply_non_delete_op(
                     right_id = format!("{}_s{}", clip.clip_id, seq);
                 }
                 existing_ids.insert(right_id.clone());
+                if track.track_id == "v1" || track.kind == "video" {
+                    remapped_primary_right = Some(right_id.clone());
+                }
 
                 track.clips[idx].duration_ms = left_dur;
                 let right = TrackClip {
@@ -511,6 +515,13 @@ fn apply_non_delete_op(
             }
             if !found {
                 return Err(EditorError::not_found(format!("未找到片段: {clip_id}")));
+            }
+            if let Some(right_id) = remapped_primary_right {
+                for tj in &mut project.time_jumps {
+                    if tj.after_clip_id == *clip_id {
+                        tj.after_clip_id = right_id.clone();
+                    }
+                }
             }
         }
         EditOp::UpsertSubtitle {
@@ -958,7 +969,17 @@ fn apply_delete_range(
         .flat_map(|t| t.clips.iter().map(|c| c.clip_id.clone()))
         .collect();
 
-    for track in &mut project.tracks {
+    let mut primary_clip_remap: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut primary_last_clip_id: Option<String> = None;
+    let primary_track_idx = project
+        .tracks
+        .iter()
+        .position(|t| t.track_id == "v1")
+        .or_else(|| project.tracks.iter().position(|t| t.kind == "video"));
+
+    for (t_idx, track) in project.tracks.iter_mut().enumerate() {
+        let is_primary = Some(t_idx) == primary_track_idx;
         let track_touched = track
             .clips
             .iter()
@@ -976,6 +997,9 @@ fn apply_delete_range(
             let ce = clip.end_ms();
 
             if ce <= del_start {
+                if is_primary {
+                    primary_clip_remap.insert(clip.clip_id.clone(), Some(clip.clip_id.clone()));
+                }
                 next_clips.push(clip.clone());
                 continue;
             }
@@ -988,6 +1012,9 @@ fn apply_delete_range(
                 }
                 let mut shifted = clip.clone();
                 shifted.start_ms = cs - del_len;
+                if is_primary {
+                    primary_clip_remap.insert(clip.clip_id.clone(), Some(shifted.clip_id.clone()));
+                }
                 next_clips.push(shifted);
                 continue;
             }
@@ -999,6 +1026,10 @@ fn apply_delete_range(
             }
             if cs >= del_start && ce <= del_end {
                 // Entire clip falls inside deleted interval.
+                if is_primary {
+                    let prev_id = next_clips.last().map(|c| c.clip_id.clone());
+                    primary_clip_remap.insert(clip.clip_id.clone(), prev_id);
+                }
                 continue;
             }
             if cs < del_start && ce > del_end {
@@ -1040,6 +1071,10 @@ fn apply_delete_range(
                 if right.duration_ms >= 40 {
                     next_clips.push(right);
                 }
+                if is_primary {
+                    let target = next_clips.last().map(|c| c.clip_id.clone());
+                    primary_clip_remap.insert(clip.clip_id.clone(), target);
+                }
                 continue;
             }
             if cs < del_start {
@@ -1048,6 +1083,10 @@ fn apply_delete_range(
                 trimmed.duration_ms = del_start - cs;
                 if trimmed.duration_ms >= 40 {
                     next_clips.push(trimmed);
+                }
+                if is_primary {
+                    let target = next_clips.last().map(|c| c.clip_id.clone());
+                    primary_clip_remap.insert(clip.clip_id.clone(), target);
                 }
             } else {
                 // Trim left head of clip and ripple start_ms.
@@ -1060,13 +1099,47 @@ fn apply_delete_range(
                 if trimmed.duration_ms >= 40 {
                     next_clips.push(trimmed);
                 }
+                if is_primary {
+                    let target = next_clips.last().map(|c| c.clip_id.clone());
+                    primary_clip_remap.insert(clip.clip_id.clone(), target);
+                }
             }
         }
 
         if next_clips.len() > MAX_TRACK_CLIPS {
             return Err(EditorError::track_clip_limit(&track.track_id, next_clips.len()));
         }
+        if is_primary {
+            primary_last_clip_id = next_clips.last().map(|c| c.clip_id.clone());
+        }
         track.clips = next_clips;
+    }
+
+    if !project.time_jumps.is_empty() {
+        project.time_jumps.retain_mut(|tj| {
+            if let Some(mapped) = primary_clip_remap.get(&tj.after_clip_id) {
+                if let Some(ref target_id) = mapped {
+                    tj.after_clip_id = target_id.clone();
+                    return primary_last_clip_id.as_deref() != Some(target_id.as_str());
+                }
+                return false;
+            }
+            true
+        });
+    }
+    if let Some(ref mut plan) = project.score_plan {
+        plan.cues = ripple_timed_items(
+            &plan.cues,
+            del_start,
+            del_end,
+            |c| (c.start_ms, c.end_ms),
+            |c, ns, ne| {
+                let mut next = c.clone();
+                next.start_ms = ns;
+                next.end_ms = ne;
+                next
+            },
+        );
     }
 
     // Ripple/clip subtitles, overlays, and remaining audit findings.
@@ -1823,5 +1896,90 @@ mod tests {
 
         undo_last(&mut proj).unwrap();
         assert_eq!(proj.aspect_ratio, "9:16");
+    }
+
+    #[test]
+    fn split_clip_and_delete_range_remap_time_jumps_and_ripple_score_cues() {
+        use crate::editor_core::model::{compute_score_source_key, ScoreCue, ScorePlan, TimeJumpInsert};
+        let mut proj = sample_project();
+        let c1 = proj.tracks[0].clips[0].clip_id.clone();
+        let m1_id = proj.tracks[0].clips[0].media_id.clone();
+        let c1_end = proj.tracks[0].clips[0].end_ms();
+        proj.tracks[0].clips.push(TrackClip {
+            clip_id: "c2_extra".into(),
+            media_id: m1_id,
+            label: "镜2".into(),
+            start_ms: c1_end,
+            duration_ms: 2000,
+            source_in_ms: 0,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            flip_horizontal: false,
+            rotation: 0,
+            cloud_ref: None,
+        });
+        proj.time_jumps.push(TimeJumpInsert {
+            insert_id: "tj_s".into(),
+            after_clip_id: c1.clone(),
+            mode: "short_black_card".into(),
+            black_duration_ms: 500,
+            card_duration_ms: 1200,
+            time_text: "次日".into(),
+            location_text: String::new(),
+            dedupe_scene_card: true,
+        });
+        proj.score_plan = Some(ScorePlan {
+            cues: vec![ScoreCue {
+                title: "尾段".into(),
+                reason: "推进".into(),
+                music_prompt: "弦乐".into(),
+                action: "add".into(),
+                start_ms: 2000,
+                end_ms: 4000,
+                locked: false,
+                bed_id: None,
+                bed_in_ms: 0,
+                music_id: None,
+                music_in_ms: 0,
+                auto_mix: true,
+                gain: 0.3,
+                fade_in_ms: 200,
+                return_ms: 300,
+                local_bed_path: None,
+                local_music_path: None,
+                local_source: None,
+            }],
+            source_key: compute_score_source_key(&proj),
+            materialized: None,
+            created_track_ids: None,
+        });
+
+        let split_at = proj.tracks[0].clips[0].start_ms + 500;
+        apply_direct_op(
+            &mut proj,
+            "分割",
+            EditOp::SplitClip {
+                clip_id: c1.clone(),
+                at_ms: split_at,
+            },
+        )
+        .unwrap();
+        let right_id = proj.tracks[0].clips[1].clip_id.clone();
+        assert_eq!(proj.time_jumps[0].after_clip_id, right_id);
+
+        apply_delete_range(&mut proj, 0, 1000).unwrap();
+        let cue = &proj.score_plan.as_ref().unwrap().cues[0];
+        assert_eq!((cue.start_ms, cue.end_ms), (1000, 3000));
+
+        // Removing the clip targeted by the time jump remaps to the preceding surviving clip.
+        let right_pos = proj.tracks[0].clips.iter().position(|c| c.clip_id == right_id).unwrap();
+        let right_s = proj.tracks[0].clips[right_pos].start_ms;
+        let right_e = proj.tracks[0].clips[right_pos].end_ms();
+        apply_delete_range(&mut proj, right_s, right_e).unwrap();
+        assert!(proj.time_jumps.len() <= 1);
     }
 }

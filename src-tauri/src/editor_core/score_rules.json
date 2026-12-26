@@ -1,0 +1,572 @@
+{
+  "schema_version": 1,
+  "anti_fragment_ms": 4000,
+  "opening_restraint_ms": 35000,
+  "threat_profiles": [
+    "vigilance",
+    "suspense",
+    "ambush",
+    "chase",
+    "standoff",
+    "reversal"
+  ],
+  "shock_profiles": [
+    "ambush",
+    "reversal",
+    "chase"
+  ],
+  "profiles": [
+    {
+      "id": "reversal",
+      "name": "危局反转",
+      "canonical_mood_role": "reversal",
+      "tempo": "106–120",
+      "default_tension": "acute",
+      "texture": "先把低声部压在悬置和弦上，在反转的一瞬让弦组与低鼓齐落，随后抽去一层，留住余悸。",
+      "guofeng_players": "低笙气柱与弦群震弓急速叠起，云锣和大堂鼓在反转点合击，切掉鼓尾后余下低胡泛音",
+      "colour": "反转",
+      "colour_phrase": "低声部逆向攀升，音域快速张开，短暂抽空后全奏骤落。瞬间撤去节奏，只留低音与不协和泛音的余震，干净截尾。",
+      "dark_pressure_prompt": "先聚拢音域再爆发，尾部不作圆满终止。",
+      "keywords": [
+        "反转",
+        "反制",
+        "烈焰吞没",
+        "火光吞没",
+        "火焰吞没",
+        "被火焰包围",
+        "火符炸开",
+        "突然反击",
+        "骤然反击",
+        "逆袭",
+        "反杀",
+        "决战",
+        "高潮",
+        "爆发"
+      ]
+    },
+    {
+      "id": "vigilance",
+      "name": "戒备加深",
+      "canonical_mood_role": "suspense",
+      "tempo": "92–104",
+      "default_tension": "tense",
+      "texture": "中低声部的两音短句错开重拍，遇停顿让出半拍，挂住未解决的低音。",
+      "guofeng_players": "低笙先压住一个持续音，中胡以近距离弱短弓错开拍点，古琴低音区偶发闷音，留出大片空白",
+      "colour": "戒备",
+      "colour_phrase": "亮音收止，低音持续，弱拍留空。中低声部以相距半音的两枚短音迟疑应答，句尾悬住。",
+      "dark_pressure_prompt": "声音由近转远，停顿逐渐拉长，留下不安。",
+      "keywords": [
+        "戒备感渐强",
+        "戒备渐强",
+        "戒备加深",
+        "戒备",
+        "警惕起来",
+        "警惕",
+        "暗中窥视",
+        "心生警觉",
+        "暗藏威胁"
+      ]
+    },
+    {
+      "id": "ambush",
+      "name": "突袭",
+      "canonical_mood_role": "crisis",
+      "tempo": "112–124",
+      "default_tension": "acute",
+      "texture": "短而清楚的开拍带入八分音型，突发动作处上下声部齐击一次，余下拍子继续走。",
+      "guofeng_players": "低胡群压弓急奏，低笙收紧和声，定音堂鼓与低弦在冲击处齐落，随即收住鼓尾",
+      "colour": "突袭",
+      "colour_phrase": "暗色低音骤入，短促的半音下行与不规则急促短弓相逼。主冲击前抽空半拍，重击后截断快音，留下低频震颤。",
+      "dark_pressure_prompt": "以骤停和单次重击制造冲击，重击后保持余压。",
+      "keywords": [
+        "突袭",
+        "中箭",
+        "突发动作",
+        "猝然",
+        "遇袭",
+        "骤袭",
+        "偷袭"
+      ]
+    },
+    {
+      "id": "chase",
+      "name": "追逼与交锋",
+      "canonical_mood_role": "crisis",
+      "tempo": "112–124",
+      "default_tension": "tense",
+      "texture": "低部保持可数的大拍，内声连续八分；距离缩短或交锋加剧时插入短组十六分，短奏错位推进。",
+      "guofeng_players": "大阮与革鼓稳住强拍，琵琶轮拨和弦组短弓交错推进，中胡在上方拉出成句的主题",
+      "colour": "追逼",
+      "colour_phrase": "低音短促切分，连续八分音型逐级上移，紧要处压成十六分，以三加三加二的错重音推进。",
+      "dark_pressure_prompt": "推动感逐步增强，强弱拍错开，保留低频重量。",
+      "keywords": [
+        "追逐",
+        "追赶",
+        "追击",
+        "追逃",
+        "奔逃",
+        "逃亡",
+        "冲刺",
+        "逼近",
+        "距离缩短",
+        "热血",
+        "激战",
+        "打斗",
+        "交锋",
+        "战斗",
+        "奔跑",
+        "危机"
+      ]
+    },
+    {
+      "id": "lament",
+      "name": "悲意与告别",
+      "canonical_mood_role": "lament",
+      "tempo": "78–94",
+      "default_tension": "calm",
+      "texture": "保留均匀内拍，低部作向下的和声进行，主线用长弓延展，句末减去打击，留住和声尾韵。",
+      "guofeng_players": "中胡和弦组舒展开主题，大阮在换和声时落根音，笙的内声缓缓下行，箫在收句处响应",
+      "colour": "悲意",
+      "colour_phrase": "低部下行，长线旋律拖过小节线，停顿后由低八度接答，打击声部退场。",
+      "dark_pressure_prompt": "",
+      "keywords": [
+        "悲",
+        "哀",
+        "告别",
+        "诀别",
+        "伤感",
+        "凋零",
+        "泪",
+        "祭奠",
+        "虐",
+        "离别",
+        "遗憾"
+      ]
+    },
+    {
+      "id": "resolve",
+      "name": "坚定与展望",
+      "canonical_mood_role": "resolve",
+      "tempo": "96–110",
+      "default_tension": "calm",
+      "texture": "舒开节拍，低部换向，上方旋律从短音展为长句，最后一个和弦保留内声运动。",
+      "guofeng_players": "中胡与弦组接回主题，大阮交代和声走向，笙从窄音程展开，琵琶在弱拍上托住前进感",
+      "colour": "释然",
+      "colour_phrase": "松开低音的持续压力，和声由窄到宽落在稳定音上，用舒展上行的长句打开空间。",
+      "dark_pressure_prompt": "",
+      "keywords": [
+        "坚定",
+        "展望",
+        "释然",
+        "抬眼站定",
+        "决心",
+        "启程",
+        "希望",
+        "落定",
+        "余波",
+        "蓄势"
+      ]
+    },
+    {
+      "id": "standoff",
+      "name": "对峙与压迫",
+      "canonical_mood_role": "standoff",
+      "tempo": "88–100",
+      "default_tension": "tense",
+      "texture": "低部以两拍为周期反复，中音固定音型错开半拍进入。双方僵持时重拍放宽，让张力由层次积累。",
+      "guofeng_players": "革鼓以相隔两拍的闷击压住重心，大提琴持续低音，低笙与中胡用缓慢逆行的长音挤压和声",
+      "colour": "压迫",
+      "colour_phrase": "转入沉重的半拍感。低音以空五度缓慢逼近，中低声部用长弓渐强叠出小二度摩擦，重拍越隔越近，和声不解决。",
+      "dark_pressure_prompt": "延长低音弓压，重心向下，保留危险感。",
+      "keywords": [
+        "对峙",
+        "压迫",
+        "僵持",
+        "危机",
+        "威胁",
+        "凶险",
+        "危险",
+        "杀意",
+        "危急",
+        "推进",
+        "矛盾"
+      ]
+    },
+    {
+      "id": "suspense",
+      "name": "悬疑与试探",
+      "canonical_mood_role": "suspense",
+      "tempo": "84–96",
+      "default_tension": "uneasy",
+      "texture": "低部暗涌，中声部以不等长的短音制造迟疑，每次停顿都留住一层极弱的颤音。",
+      "guofeng_players": "古琴低弦滑音在近处断续出现，箫的气声织入远处低弦颤音，停在未解和声上",
+      "colour": "悬疑",
+      "colour_phrase": "压低音量，固定低音下潜，上方以窄音程缓慢摩擦。长短不等的休止打断规整拍点，近乎静止时仍有暗流。",
+      "dark_pressure_prompt": "持续悬置，越安静越紧绷。",
+      "keywords": [
+        "悬疑",
+        "试探",
+        "推理",
+        "不安",
+        "沉思",
+        "绷紧",
+        "紧张",
+        "秘密",
+        "暗流",
+        "局势"
+      ]
+    },
+    {
+      "id": "lively",
+      "name": "欢快与诙谐",
+      "canonical_mood_role": "lively",
+      "tempo": "106–120",
+      "default_tension": "calm",
+      "texture": "低音在正拍上支撑，中声部以弹跳的八分和弱拍应答；笑点短停半拍，下一句即接回原步速。",
+      "guofeng_players": "大阮沿根音跳进，琵琶和扬琴分摊弱拍，中胡留住暖和声，笛子用短句呼应人物动作",
+      "colour": "欢快",
+      "colour_phrase": "以明亮短句和错拍应答展开，弹跳的弱拍与轻巧停顿形成俏皮节奏。",
+      "dark_pressure_prompt": "",
+      "keywords": [
+        "欢快",
+        "欢腾",
+        "诙谐",
+        "搞怪",
+        "嬉闹",
+        "搞笑",
+        "耍贫",
+        "逗趣",
+        "轻快",
+        "拌嘴",
+        "幽默",
+        "喜剧",
+        "俏皮"
+      ]
+    },
+    {
+      "id": "epic",
+      "name": "史诗与揭示",
+      "canonical_mood_role": "resolve",
+      "tempo": "76–96",
+      "default_tension": "calm",
+      "texture": "以开阔的大拍打底，内声八分流动，空间展开时逐层打开音域，重音集中在揭示点。",
+      "guofeng_players": "大阮与低弦撑开底部，笙和弦组由内向外展开，长笛引出主题，堂鼓标出空间揭示",
+      "colour": "恢弘",
+      "colour_phrase": "深低音铺开宽阔音程，高声部渐次叠入，在揭示点以大拍打开音场。",
+      "dark_pressure_prompt": "",
+      "keywords": [
+        "史诗",
+        "古墓",
+        "秘境",
+        "揭示",
+        "宏大",
+        "降世"
+      ]
+    },
+    {
+      "id": "quiet",
+      "name": "温柔与回忆",
+      "canonical_mood_role": "quiet",
+      "tempo": "88–100",
+      "default_tension": "calm",
+      "texture": "低部用连贯的长线走过换和声，中声部柔和分解和弦，旋律句尾留出呼吸，轻声处仍有内拍。",
+      "guofeng_players": "中胡与弦组托出长线，大阮柔和换根音，琵琶分解和弦穿过旋律空隙，箫轻声回应",
+      "colour": "温柔",
+      "colour_phrase": "柔和长音与疏朗的分解和弦轮流呼吸，近距离的旋律落在稳定和声上。",
+      "dark_pressure_prompt": "",
+      "keywords": [
+        "温柔",
+        "温情",
+        "宁静",
+        "舒缓",
+        "静修",
+        "回忆",
+        "旧忆",
+        "安宁",
+        "亲密",
+        "柔情",
+        "暖",
+        "甜",
+        "恋爱",
+        "心动"
+      ]
+    },
+    {
+      "id": "daily",
+      "name": "市井与日常",
+      "canonical_mood_role": "daily",
+      "tempo": "96–108",
+      "default_tension": "calm",
+      "texture": "低部稳住拍点，中声部以轻巧的分解和弦移动，上方主题从容回答；对白来时收短高音，维持底部律动。",
+      "guofeng_players": "琵琶与中胡交接短主题，大阮轻快走根音，弦组的分解和弦维持流动，笛子在句尾应答",
+      "colour": "日常",
+      "colour_phrase": "温暖舒展，主奏在中音区轻巧问答，低音以均匀步幅行进。",
+      "dark_pressure_prompt": "",
+      "keywords": [
+        "日常",
+        "坊市",
+        "生活",
+        "烟火",
+        "闲适",
+        "集市",
+        "街市",
+        "轻松",
+        "校园"
+      ]
+    }
+  ],
+  "genre_priority": [
+    "guofeng",
+    "electronic_scifi",
+    "jazz_blues",
+    "rock_metal",
+    "modern_urban",
+    "orchestral_cinematic",
+    "fallback"
+  ],
+  "genre_arrangements": {
+    "guofeng": {
+      "keywords": [
+        "古风",
+        "国风",
+        "武侠",
+        "仙侠",
+        "修仙",
+        "古装",
+        "中式",
+        "民乐",
+        "古典中国",
+        "权谋",
+        "宫斗",
+        "朝堂",
+        "历史",
+        "穿越",
+        "重生古代",
+        "民国",
+        "wuxia",
+        "historical"
+      ],
+      "use_profile_guofeng_players": true,
+      "normal": "",
+      "dark": "",
+      "shock": ""
+    },
+    "electronic_scifi": {
+      "keywords": [
+        "电子",
+        "科幻",
+        "合成器",
+        "赛博",
+        "末世",
+        "机甲",
+        "scifi",
+        "sci-fi",
+        "cyber"
+      ],
+      "use_profile_guofeng_players": false,
+      "normal": "模拟合成器奏主题，低音合成器与宽幅和声垫分层支撑，电子鼓与颗粒状打击交替推进",
+      "dark": "低频合成器逐渐打开滤波，窄音程和声垫缓慢拍动，颗粒打击间歇渗入",
+      "shock": "失真低频脉冲与切分鼓组急停，金属合成器在落点炸开"
+    },
+    "jazz_blues": {
+      "keywords": [
+        "爵士",
+        "jazz",
+        "蓝调",
+        "blues"
+      ],
+      "use_profile_guofeng_players": false,
+      "normal": "钢琴与弱音小号轮流交代主题，低音提琴托住和声，刷鼓分出轻重，句尾用短促的铜管应答",
+      "dark": "低音提琴持续拉弓，钢琴低音半音相擦，弱音小号以长音加压",
+      "shock": "低音提琴反拍断奏，钢琴低区密集音簇与通鼓同步截断"
+    },
+    "rock_metal": {
+      "keywords": [
+        "摇滚",
+        "rock",
+        "金属",
+        "metal"
+      ],
+      "use_profile_guofeng_players": false,
+      "normal": "电吉他奏主题，另一把吉他用中音区和弦应答，贝斯承托低部，底鼓与通鼓接力推进",
+      "dark": "贝斯低音延宕，电吉他反馈缓慢抬升，落地嗵鼓隔拍闷击",
+      "shock": "电吉他闷音切分疾奏，失真贝斯与底鼓短促齐落"
+    },
+    "modern_urban": {
+      "keywords": [
+        "现代",
+        "都市",
+        "当代",
+        "流行",
+        "甜宠",
+        "恋爱",
+        "言情",
+        "爱情",
+        "治愈",
+        "校园",
+        "家庭",
+        "职场",
+        "商战",
+        "喜剧",
+        "轻喜",
+        "搞笑",
+        "沙雕",
+        "萌宝",
+        "幽默",
+        "comedy",
+        "romance",
+        "sweet",
+        "modern",
+        "urban"
+      ],
+      "use_profile_guofeng_players": false,
+      "normal": "钢琴呈示主题，中提琴与大提琴铺开内声部，电贝斯稳住根音，克制的鼓组托起转折",
+      "dark": "钢琴低区闷音停顿，大提琴震弓收紧，合成低音逐次逼近",
+      "shock": "电贝斯与钢琴低区断奏交错，低弦急弓带入大鼓重击"
+    },
+    "orchestral_cinematic": {
+      "keywords": [
+        "美剧",
+        "管弦",
+        "交响",
+        "好莱坞",
+        "电影",
+        "史诗",
+        "影视",
+        "悬疑",
+        "刑侦",
+        "推理",
+        "惊悚",
+        "动作",
+        "枪战",
+        "奇幻",
+        "thriller",
+        "suspense",
+        "mystery",
+        "action",
+        "orchestral"
+      ],
+      "use_profile_guofeng_players": false,
+      "normal": "中提琴和圆号交接主题，大提琴与低音提琴分层支撑，木管作对位应答，定音鼓衬托转折",
+      "dark": "低音提琴拉出阴影，弱音圆号和中提琴以窄音程缓缓挤压，低鼓稀疏闷击",
+      "shock": "低铜管骤然强奏，大提琴群短弓疾走，定音鼓与低音提琴在主拍合击"
+    },
+    "fallback": {
+      "keywords": [],
+      "use_profile_guofeng_players": false,
+      "normal": "钢琴与中低音弦乐交接主题，中声部铺开克制和声，低音稳住根音，轻打击随段落起伏",
+      "dark": "低音主奏先入，中声部持续摩擦，低频打击与短促断音呼应",
+      "shock": "低音与弦群断奏急起，低频打击在反转主拍合击并迅速收尾"
+    }
+  },
+  "arrangement_suffix": {
+    "normal": "主线在前，内声在两侧呼应，低部集中，给原片对白留出中高音空间。",
+    "dark": "低区有重量，中频为原片对白留空，收紧高音，禁用明亮跳奏和俏皮装饰。"
+  },
+  "pressure_levels": {
+    "calm": {
+      "label": "平稳",
+      "movement": "让主题从容展开。"
+    },
+    "uneasy": {
+      "label": "微紧",
+      "movement": "保留一条低部脉搏，答句末音悬而未决。"
+    },
+    "tense": {
+      "label": "紧张",
+      "movement": "缩短内声反复的间隔，用悬置和声牵住注意力，表情或光线变暖时保持底拍。"
+    },
+    "acute": {
+      "label": "高压",
+      "movement": "低部稳定压拍，短弓与拨弦错开推进，冲突落点合奏一次，落点之后留住余压。"
+    }
+  },
+  "tension_guardrails": {
+    "release_keywords": [
+      "危机已解除",
+      "危险已解除",
+      "危机解除",
+      "危险解除",
+      "威胁已消失",
+      "威胁消失",
+      "确认安全",
+      "终于脱险",
+      "化险为夷",
+      "放下戒备",
+      "如释重负"
+    ],
+    "unresolved_keywords": [
+      "未解除",
+      "未解",
+      "未明朗",
+      "仍在",
+      "未消",
+      "仍未",
+      "尚未",
+      "未退"
+    ],
+    "fire_reversal_keywords": [
+      "火光吞没",
+      "火焰吞没",
+      "烈焰吞没",
+      "被火光包围",
+      "被火焰包围",
+      "被烈焰包围",
+      "火符炸开",
+      "突然反击",
+      "骤然反击"
+    ],
+    "active_threat_keywords": [
+      "持刃逼近",
+      "持刀逼近",
+      "以刀相逼",
+      "刀锋逼近",
+      "带伤对峙",
+      "中箭",
+      "遭袭",
+      "突袭"
+    ]
+  },
+  "contrast_rules": {
+    "shared_motif_markers": [
+      "全片四音主题",
+      "全片主题",
+      "贯穿主题",
+      "贯穿动机",
+      "开场主题",
+      "开场动机",
+      "原有主题",
+      "前段主题",
+      "沿用主题",
+      "接回主题",
+      "原动机"
+    ],
+    "bounce_markers": [
+      "欢快",
+      "活泼",
+      "明快",
+      "俏皮",
+      "轻快",
+      "诙谐",
+      "轻巧",
+      "跳跃",
+      "弹跳",
+      "悠扬",
+      "笛子应答",
+      "明亮的拨弦"
+    ],
+    "tail_strip_phrases": [
+      "可接下一段的",
+      "接向下段的",
+      "为下段铺垫的",
+      "适合同场无缝衔接延展。"
+    ],
+    "cut_tail_return_ms_cap": 250
+  },
+  "music_guardrails": {
+    "opening_restraint": "开场克制：前段对白试探期禁用孤立清脆高频拨弦与早进重鼓，优先用低频暗色持续长音或柔和脉冲托底。",
+    "action_demelodize": "打戏去旋律化：禁用纤细长线条旋律与花哨拨奏装饰，改用低音弦乐短断奏脉冲、紧鼓与暗色低音承托。",
+    "dense_dialogue_no_pop_drums": "对白密集区禁用流行强拍重鼓，中频为人物台词留白。",
+    "anti_fragment_rule": "原声留白或画内源音乐结束后不足4秒不再新起碎片配乐，直接并入留白。"
+  }
+}

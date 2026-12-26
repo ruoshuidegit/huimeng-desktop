@@ -11,6 +11,34 @@ fn invalid(message: &str) -> EditorError {
 }
 
 fn validate_removals(project: &ProjectFile, plan: &SmartPlan) -> Result<(), EditorError> {
+    if plan.trim_aggressiveness == "aggressive" {
+        let total = project.total_duration_ms();
+        for r in &plan.removals {
+            let (a, b) = (r.start_ms, r.end_ms);
+            if a >= b || b > total {
+                return Err(invalid("待裁片段超出工程时间范围，请重新分析"));
+            }
+            let touches = |left, right| a < right && left < b;
+            if project
+                .subtitles
+                .iter()
+                .any(|s| touches(s.start_ms, s.end_ms))
+                || plan
+                    .auto_subtitles
+                    .iter()
+                    .any(|s| touches(s.start_ms, s.end_ms))
+                || project
+                    .audio_clips
+                    .iter()
+                    .any(|c| c.track_id == "a2" && touches(c.start_ms, c.end_ms()))
+            {
+                return Err(EditorError::speech_protected(
+                    "待裁片段涉及对白、字幕或配音，请重新核对",
+                ));
+            }
+        }
+        return Ok(());
+    }
     let safe = merge_intervals(
         project
             .findings
@@ -459,16 +487,79 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
         return Ok(plan.warnings.clone());
     }
     // 先完成所有可能失败的检查和配音换算，再一次替换，失败时原工程不变。
+    let old_video_clips = project
+        .primary_video_track()
+        .map(|t| {
+            let mut c = t.clips.clone();
+            c.sort_by_key(|v| v.start_ms);
+            c
+        })
+        .unwrap_or_default();
     let mut audio = project.audio_clips.clone();
-    let locked = project
-        .tracks
+    let a2_locked = project
+        .audio_tracks
         .iter()
         .any(|t| t.track_id == "a2" && t.locked);
-    for clip in &mut audio {
+    let mut kept_audio = Vec::with_capacity(audio.len());
+    for mut clip in audio.drain(..) {
         if clip.track_id == "a2" {
-            clock.dub(clip, locked)?;
+            clock.dub(&mut clip, a2_locked)?;
+            kept_audio.push(clip);
+        } else if matches!(clip.track_id.as_str(), "a4" | "a5" | "a6") {
+            let tid_locked = project
+                .audio_tracks
+                .iter()
+                .any(|t| t.track_id == clip.track_id && t.locked);
+            if tid_locked || clip.locked {
+                kept_audio.push(clip);
+            } else {
+                let old_s = clip.start_ms;
+                let new_s = clock.at(old_s);
+                let new_e = clock.at(clip.end_ms());
+                if new_e > new_s {
+                    let mut dur = new_e - new_s;
+                    if matches!(clip.track_id.as_str(), "a5" | "a6") {
+                        dur = dur.min(clip.duration_ms);
+                    } else if clip.track_id == "a4" && clip.source_duration_ms > 0 {
+                        let max_avail = ((clip.source_duration_ms.saturating_sub(clip.source_in_ms)) as f64
+                            / clip.speed.max(0.1))
+                        .round() as u64;
+                        if max_avail > 0 {
+                            dur = dur.min(max_avail);
+                        }
+                    }
+                    let local = |ms: u64| {
+                        clock
+                            .at(old_s.saturating_add(ms))
+                            .saturating_sub(new_s)
+                            .min(dur)
+                    };
+                    clip.fade_in_ms = local(clip.fade_in_ms).min(dur / 2);
+                    clip.fade_out_ms =
+                        dur.saturating_sub(local(clip.duration_ms.saturating_sub(clip.fade_out_ms)))
+                            .min(dur.saturating_sub(clip.fade_in_ms));
+                    for pt in &mut clip.gain_points {
+                        pt.time_ms = local(pt.time_ms);
+                    }
+                    clip.gain_points.sort_by_key(|pt| pt.time_ms);
+                    clip.gain_points.dedup_by(|a, b| {
+                        if a.time_ms == b.time_ms {
+                            b.level = a.level;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    clip.start_ms = new_s;
+                    clip.duration_ms = dur;
+                    kept_audio.push(clip);
+                }
+            }
+        } else {
+            kept_audio.push(clip);
         }
     }
+    audio = kept_audio;
     if project
         .subtitles
         .iter()
@@ -483,6 +574,56 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
         .ok_or_else(|| invalid("主轨不存在"))?
         .clips = track;
     project.audio_clips = audio;
+    if !project.time_jumps.is_empty() {
+        let new_last_id = project
+            .primary_video_track()
+            .and_then(|t| t.clips.iter().max_by_key(|c| c.end_ms()))
+            .map(|c| c.clip_id.clone());
+        let new_clips_sorted = project
+            .primary_video_track()
+            .map(|t| {
+                let mut c = t.clips.clone();
+                c.sort_by_key(|v| (v.start_ms, v.end_ms()));
+                c
+            })
+            .unwrap_or_default();
+        project.time_jumps.retain_mut(|tj| {
+            let Some(old_clip) = old_video_clips
+                .iter()
+                .find(|c| c.clip_id == tj.after_clip_id)
+            else {
+                return false;
+            };
+            let cut_new_ms = clock.at(old_clip.end_ms());
+            let Some(mapped) = new_clips_sorted
+                .iter()
+                .rfind(|c| c.end_ms() <= cut_new_ms)
+            else {
+                return false;
+            };
+            if new_last_id.as_deref() == Some(mapped.clip_id.as_str()) {
+                return false;
+            }
+            tj.after_clip_id = mapped.clip_id.clone();
+            true
+        });
+    }
+    if let Some(mut sp) = project.score_plan.take() {
+        sp.cues.retain_mut(|cue| {
+            let s = clock.at(cue.start_ms);
+            let e = clock.at(cue.end_ms);
+            if e <= s {
+                return false;
+            }
+            cue.start_ms = s;
+            cue.end_ms = e;
+            true
+        });
+        if !sp.cues.is_empty() {
+            sp.source_key = super::model::compute_score_source_key(project);
+            project.score_plan = Some(sp);
+        }
+    }
     for cue in &mut project.subtitles {
         cue.start_ms = clock.at(cue.start_ms);
         cue.end_ms = clock.at(cue.end_ms);
@@ -838,5 +979,297 @@ mod tests {
         apply(&mut p, &draft).unwrap();
         assert_eq!(p.tracks[0].clips[1].start_ms, 3500);
         assert_eq!(p.tracks[0].clips[1].source_in_ms, 1000);
+    }
+
+    #[test]
+    fn aggressive_removals_apply_remap_undo_and_guard_speech() {
+        use super::super::draft::{apply_draft, propose_draft, undo_last};
+        use super::super::ffmpeg::compute_sha256_prefix;
+        use super::super::model::EditOp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_asset = |id: &str| {
+            let path = dir.path().join(format!("{id}.mp4"));
+            std::fs::write(&path, b"test").unwrap();
+            let (size_bytes, sha256_prefix) = compute_sha256_prefix(&path).unwrap();
+            MediaAsset {
+                path: path.to_string_lossy().into_owned(),
+                size_bytes,
+                sha256_prefix,
+                ..asset(id)
+            }
+        };
+        let mut p =
+            init_project_from_media_list(None, vec![real_asset("one"), real_asset("two")]).unwrap();
+        // 不添加 findings，验证保守拒绝而激进放行
+        p.subtitles.push(subtitle(5200, 6000));
+        p.audio_clips.push(AudioClip {
+            start_ms: 5200,
+            duration_ms: 800,
+            ..audio("a2")
+        });
+        let agg_plan = SmartPlan {
+            trim_aggressiveness: "aggressive".into(),
+            before_ms: 8000,
+            duration_ms: 3200,
+            removals: vec![
+                Removal {
+                    start_ms: 0,
+                    end_ms: 4000,
+                    reason: "激进删镜".into(),
+                },
+                Removal {
+                    start_ms: 4000,
+                    end_ms: 4800,
+                    reason: "镜首深裁".into(),
+                },
+            ],
+            decisions: vec![clip("clip_2", 4800, 8000)],
+            ..Default::default()
+        };
+
+        // 保守模式无 findings 必须被拒绝
+        let mut cons_plan = agg_plan.clone();
+        cons_plan.trim_aggressiveness = "conservative".into();
+        assert!(apply(&mut p.clone(), &cons_plan).is_err());
+
+        // 激进模式重叠 subtitles / auto_subtitles / a2 均报 SPEECH_PROTECTED
+        let mut bad_sub = agg_plan.clone();
+        bad_sub.removals[1].end_ms = 5300;
+        bad_sub.decisions[0].start_ms = 5300;
+        bad_sub.decisions[0].duration_ms = 2700;
+        bad_sub.duration_ms = 2700;
+        assert_eq!(apply(&mut p.clone(), &bad_sub).unwrap_err().code, "SPEECH_PROTECTED");
+
+        let mut p_auto = p.clone();
+        p_auto.subtitles.clear();
+        p_auto.audio_clips.clear();
+        let mut bad_auto = bad_sub.clone();
+        bad_auto.auto_subtitles = vec![subtitle(5200, 6000)];
+        assert_eq!(apply(&mut p_auto, &bad_auto).unwrap_err().code, "SPEECH_PROTECTED");
+
+        let mut p_a2 = p.clone();
+        p_a2.subtitles.clear();
+        assert_eq!(apply(&mut p_a2, &bad_sub).unwrap_err().code, "SPEECH_PROTECTED");
+
+        // 正常激进应用 + 重映射 + 撤销还原
+        let before_json = serde_json::to_value(&p.tracks).unwrap();
+        let base = p.revision;
+        let draft = propose_draft(
+            &mut p,
+            base,
+            "smart_polish",
+            "codex",
+            "激进精剪",
+            vec![EditOp::SmartPolish { plan: agg_plan }],
+        )
+        .unwrap();
+        apply_draft(&mut p, &draft.draft_id, Some(base)).unwrap();
+        assert_eq!(p.total_duration_ms(), 3200);
+        assert_eq!(p.tracks[0].clips.len(), 1);
+        assert_eq!(p.tracks[0].clips[0].clip_id, "clip_2");
+        assert_eq!(p.tracks[0].clips[0].source_in_ms, 800);
+        assert_eq!((p.subtitles[0].start_ms, p.subtitles[0].end_ms), (400, 1200));
+        assert_eq!((p.audio_clips[0].start_ms, p.audio_clips[0].duration_ms), (400, 800));
+        undo_last(&mut p).unwrap();
+        assert_eq!(p.total_duration_ms(), 8000);
+        assert_eq!(serde_json::to_value(&p.tracks).unwrap(), before_json);
+    }
+
+    #[test]
+    fn speed_apply_remaps_extra_audio_time_jumps_and_score_plan() {
+        let mut p = init_project_from_media_list(
+            None,
+            vec![asset("a1"), asset("a2"), asset("a3")],
+        )
+        .unwrap();
+        // Normalize three 4s clips -> 0..4000, 4000..8000, 8000..12000
+        let c1_id = p.tracks[0].clips[0].clip_id.clone();
+        let c2_id = p.tracks[0].clips[1].clip_id.clone();
+        let c3_id = p.tracks[0].clips[2].clip_id.clone();
+        p.tracks[0].clips[0].start_ms = 0;
+        p.tracks[0].clips[0].duration_ms = 4000;
+        p.tracks[0].clips[1].start_ms = 4000;
+        p.tracks[0].clips[1].duration_ms = 4000;
+        p.tracks[0].clips[2].start_ms = 8000;
+        p.tracks[0].clips[2].duration_ms = 4000;
+        p.audio_tracks.push(super::super::model::AudioTrackMeta {
+            track_id: "a4".into(),
+            name: "环境底声".into(),
+            role: "ambient".into(),
+            muted: false,
+            solo: false,
+            locked: false,
+            volume: 1.0,
+        });
+        p.audio_tracks.push(super::super::model::AudioTrackMeta {
+            track_id: "a5".into(),
+            name: "动作拟音".into(),
+            role: "sfx".into(),
+            muted: false,
+            solo: false,
+            locked: false,
+            volume: 1.0,
+        });
+        p.audio_tracks.push(super::super::model::AudioTrackMeta {
+            track_id: "a6".into(),
+            name: "剧情提示音".into(),
+            role: "sfx".into(),
+            muted: false,
+            solo: false,
+            locked: true,
+            volume: 1.0,
+        });
+        let mk_audio = |id: &str, tid: &str, start_ms: u64, dur_ms: u64, src_dur_ms: u64| AudioClip {
+            clip_id: id.into(),
+            track_id: tid.into(),
+            label: id.into(),
+            path: format!("{id}.wav"),
+            start_ms,
+            duration_ms: dur_ms,
+            source_in_ms: 0,
+            source_duration_ms: src_dur_ms,
+            speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            locked: false,
+            fade_in_ms: 100,
+            fade_out_ms: 100,
+            gain_points: vec![GainPoint { time_ms: dur_ms / 2, level: 0.8 }],
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: None,
+            stem_origin: Some("library".into()),
+            waveform_peaks: Vec::new(),
+        };
+        p.audio_clips = vec![
+            // a4 spans into slowed c1 (0..4000 -> 0..8000), capped by source_duration_ms=4500
+            mk_audio("amb1", "a4", 500, 1000, 4500),
+            // a5 inside slowed c1 (500ms at 0.5x -> must stay <= 500ms, never stretch to 1000ms)
+            mk_audio("sfx_pt", "a5", 1000, 500, 500),
+            // a5 inside deleted middle clip c2 -> dropped
+            mk_audio("sfx_del", "a5", 5000, 400, 400),
+            // a6 locked track -> preserved unchanged
+            mk_audio("cue_lock", "a6", 8200, 400, 400),
+        ];
+        p.time_jumps = vec![
+            super::super::model::TimeJumpInsert {
+                insert_id: "tj_split".into(),
+                after_clip_id: c1_id.clone(),
+                mode: "short_black_card".into(),
+                black_duration_ms: 500,
+                card_duration_ms: 0,
+                time_text: "split".into(),
+                location_text: String::new(),
+                dedupe_scene_card: true,
+            },
+            super::super::model::TimeJumpInsert {
+                insert_id: "tj_del".into(),
+                after_clip_id: c2_id.clone(),
+                mode: "short_black_card".into(),
+                black_duration_ms: 500,
+                card_duration_ms: 0,
+                time_text: "del".into(),
+                location_text: String::new(),
+                dedupe_scene_card: true,
+            },
+        ];
+        p.score_plan = Some(super::super::model::ScorePlan {
+            cues: vec![
+                super::super::model::ScoreCue {
+                    start_ms: 0,
+                    end_ms: 4000,
+                    title: "c1".into(),
+                    action: "add".into(),
+                    reason: String::new(),
+                    music_prompt: String::new(),
+                    gain: 0.3,
+                    fade_in_ms: 500,
+                    return_ms: 500,
+                    locked: false,
+                    bed_id: None,
+                    bed_in_ms: 0,
+                    music_id: None,
+                    music_in_ms: 0,
+                    auto_mix: false,
+                    local_bed_path: None,
+                    local_music_path: None,
+                    local_source: None,
+                },
+                super::super::model::ScoreCue {
+                    start_ms: 4200,
+                    end_ms: 7800,
+                    title: "c2_drop".into(),
+                    action: "add".into(),
+                    reason: String::new(),
+                    music_prompt: String::new(),
+                    gain: 0.3,
+                    fade_in_ms: 500,
+                    return_ms: 500,
+                    locked: false,
+                    bed_id: None,
+                    bed_in_ms: 0,
+                    music_id: None,
+                    music_in_ms: 0,
+                    auto_mix: false,
+                    local_bed_path: None,
+                    local_music_path: None,
+                    local_source: None,
+                },
+            ],
+            source_key: "stale".into(),
+            materialized: Some(false),
+            created_track_ids: None,
+        });
+
+        let slow_plan = SmartPlan {
+            trim_aggressiveness: "aggressive".into(),
+            before_ms: 12000,
+            duration_ms: 10000, // c1 split 0..2000 (0.5x->4000) + 2000..4000 (1x->2000) = 6000; c2 removed; c3 4000
+            removals: vec![Removal {
+                start_ms: 4000,
+                end_ms: 8000,
+                reason: "删中段".into(),
+            }],
+            decisions: vec![
+                SmartDecision {
+                    clip_id: c1_id.clone(),
+                    start_ms: 0,
+                    end_ms: 2000,
+                    duration_ms: 4000,
+                    points: vec![(0, 0.5), (2000, 0.5)],
+                    reason: "慢放前段".into(),
+                    ..Default::default()
+                },
+                clip(&c1_id, 2000, 4000),
+                clip(&c3_id, 8000, 12000),
+            ],
+            ..Default::default()
+        };
+        apply(&mut p, &slow_plan).unwrap();
+
+        // c1 was split into two subclips; tj_split and tj_del both map to the last surviving subclip of c1 (not c3!).
+        assert_eq!(p.tracks[0].clips.len(), 3);
+        let c1_last_id = p.tracks[0].clips[1].clip_id.clone();
+        assert_ne!(c1_last_id, c1_id);
+        assert_eq!(p.time_jumps.len(), 2);
+        assert!(p.time_jumps.iter().all(|tj| tj.after_clip_id == c1_last_id));
+
+        // a4 mapped and capped; a5 point SFX not stretched past 500ms; deleted a5 dropped; locked a6 preserved.
+        let amb = p.audio_clips.iter().find(|c| c.clip_id == "amb1").unwrap();
+        assert_eq!(amb.start_ms, 1000);
+        assert!(amb.duration_ms <= 2000);
+        let sfx = p.audio_clips.iter().find(|c| c.clip_id == "sfx_pt").unwrap();
+        assert_eq!(sfx.start_ms, 2000);
+        assert_eq!(sfx.duration_ms, 500);
+        assert!(p.audio_clips.iter().all(|c| c.clip_id != "sfx_del"));
+        let lock = p.audio_clips.iter().find(|c| c.clip_id == "cue_lock").unwrap();
+        assert_eq!((lock.start_ms, lock.duration_ms), (8200, 400));
+
+        // score_plan dropped collapsed c2 cue, remapped c1 cue to 0..6000, and updated source_key.
+        let sp = p.score_plan.as_ref().unwrap();
+        assert_eq!(sp.cues.len(), 1);
+        assert_eq!((sp.cues[0].start_ms, sp.cues[0].end_ms), (0, 6000));
+        assert_eq!(sp.source_key, super::super::model::compute_score_source_key(&p));
     }
 }

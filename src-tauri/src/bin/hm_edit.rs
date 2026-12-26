@@ -39,7 +39,7 @@ fn usage_text() -> &'static str {
   hm-edit audio envelope [--project <HMPROJ>] --clip-id <ID> [--volume <0..2>] [--fade-in-ms <MS>] [--fade-out-ms <MS>] [--gain-points <JSON>]
   hm-edit audio automix [--project <HMPROJ>] [--clip-id <ID>] [--profile calm|tense|acute] [--duck-db 7.5] [--impact-ms <MS>] [--apply]
   hm-edit audio remove [--project <HMPROJ>] <CLIP_ID>
-  hm-edit audio mix [--project <HMPROJ>] [--original-volume <0..2>] [--dub-volume <0..2>] [--bgm-volume <0..2>] [--duck-gain <0..1>] [--duck | --no-duck] [--mute-original | --unmute-original]
+  hm-edit audio mix [--project <HMPROJ>] [--original-volume <0..2>] [--dub-volume <0..2>] [--bgm-volume <0..2>] [--duck-gain <0..1>] [--duck | --no-duck] [--mute-original | --unmute-original] [--audio-finish-preset off|gentle_denoise|cinema_vocal] [--dialogue-space-filter off|flashback|phone] [--ambient-bed-lpf-hz <480..1000>]
   hm-edit rhythm analyze [--project <HMPROJ>] [--source auto|bgm|original|visual] [--clip-id <ID>] [--bpm-min 70] [--bpm-max 160]
   hm-edit rhythm plan [--project <HMPROJ>] [--mode markers|beat_cuts] [--pace fast|natural|calm] [--max-markers 48] [--apply]
   hm-edit marker add [--project <HMPROJ>] --at-ms <MS> [--label <TEXT>] [--color <HEX>] [--marker-id <ID>]
@@ -64,6 +64,7 @@ fn usage_text() -> &'static str {
   hm-edit score submit [--project <HMPROJ>] --prompt <TEXT> [--start-ms <MS>] [--duration-s <S>] [--job-id <ID>] [--provider auto|huimeng_cloud|volc_ark] [--max-credits <N>] [--auto-import] [--dry-run]
   hm-edit score import [--project <HMPROJ>] --job-id <ID> [--track a3|a2] [--start-ms <MS>] [--replace-overlap]
   hm-edit score separate [--project <HMPROJ>] [--start-ms <MS>] [--end-ms <MS>] [--chunk-s 55] [--stems dialogue,bgm,sfx] [--mute-original] [--dry-run]
+  hm-edit score separate-local [--project <HMPROJ>] [--start-ms <MS>] [--end-ms <MS>] [--mute-original] [--no-backfill-bed]
   hm-edit mcp
   hm-edit agent-setup [--codex] [--workbuddy] [--claude] [--apply | --dry-run] [--bin <PATH>]
 "#
@@ -117,7 +118,7 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "claude" | "apply" | "dry-run" | "duck"
             | "no-duck" | "mute-original" | "unmute-original" | "auto-import" | "no-subtitles"
             | "keep-a3"
-            | "replace-overlap" | "no-audio" | "no-vad" | "replace" => {
+            | "replace-overlap" | "no-audio" | "no-vad" | "replace" | "no-backfill-bed" => {
                 booleans.insert(key.to_string());
                 i += 1;
             }
@@ -132,7 +133,8 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "impact-ms" | "bpm-min" | "bpm-max" | "pace" | "max-markers"
             | "mood" | "style" | "duration-s" | "prompt" | "job-id" | "format"
             | "tension" | "chunk-s" | "stems" | "max-credits" | "max-cues" | "batch-id" | "pack-code"
-            | "reuse-mode" | "series-key" | "max-unique" | "drafts" => {
+            | "reuse-mode" | "series-key" | "max-unique" | "drafts"
+            | "audio-finish-preset" | "dialogue-space-filter" | "ambient-bed-lpf-hz" => {
                 if i + 1 >= args.len() {
                     return Err(EditorError::invalid_input(format!("参数 --{key} 缺少取值")));
                 }
@@ -762,6 +764,18 @@ fn run() -> Result<Option<Value>, EditorError> {
             } else if parsed.booleans.contains("unmute-original") {
                 params["mute_original_audio"] = json!(false);
             }
+            if let Some(v) = parsed.flags.get("audio-finish-preset") {
+                params["audio_finish_preset"] = if v == "off" { json!(null) } else { json!(v) };
+            }
+            if let Some(v) = parsed.flags.get("dialogue-space-filter") {
+                params["dialogue_space_filter"] = if v == "off" { json!(null) } else { json!(v) };
+            }
+            if let Some(v) = parsed.flags.get("ambient-bed-lpf-hz") {
+                let hz: u64 = v
+                    .parse()
+                    .map_err(|_| EditorError::invalid_input("--ambient-bed-lpf-hz 必须为整数"))?;
+                params["ambient_bed_lpf_hz"] = json!(hz);
+            }
             dispatch_smart("audio.mix", &params, proj_ref)?
         }
         ("render", "mp4") => {
@@ -1082,6 +1096,25 @@ fn run() -> Result<Option<Value>, EditorError> {
                 params["stems"] = json!(list);
             }
             dispatch_smart("score.separate", &params, proj_ref)?
+        }
+        ("score", "separate-local") => {
+            let mut params = json!({
+                "mute_original": parsed.booleans.contains("mute-original"),
+                "apply_to_score_plan": !parsed.booleans.contains("no-backfill-bed"),
+            });
+            if let Some(start_raw) = parsed.flags.get("start-ms") {
+                let ms = start_raw
+                    .parse::<u64>()
+                    .map_err(|_| EditorError::invalid_input("start-ms 必须为非负整数"))?;
+                params["start_ms"] = json!(ms);
+            }
+            if let Some(end_raw) = parsed.flags.get("end-ms") {
+                let ms = end_raw
+                    .parse::<u64>()
+                    .map_err(|_| EditorError::invalid_input("end-ms 必须为非负整数"))?;
+                params["end_ms"] = json!(ms);
+            }
+            dispatch_smart("score.separate_local", &params, proj_ref)?
         }
         _ => {
             return Err(EditorError::invalid_input(format!(

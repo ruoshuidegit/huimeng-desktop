@@ -7,6 +7,7 @@
 
 pub mod agent_setup;
 pub mod artwork;
+pub mod audio_finish;
 pub mod cast_intro;
 pub mod cloud;
 mod intro_faces;
@@ -27,6 +28,7 @@ pub mod graphics;
 pub mod jianying;
 pub mod mcp;
 pub mod model;
+pub mod music_align;
 pub mod post_finish;
 pub mod projects;
 pub mod render;
@@ -36,6 +38,7 @@ pub mod rpc;
 pub mod scoring;
 pub mod script_context;
 pub(crate) mod secure_store;
+pub mod separation;
 pub mod server;
 mod codex_cut;
 mod codex_runner;

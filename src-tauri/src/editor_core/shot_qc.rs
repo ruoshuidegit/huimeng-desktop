@@ -49,7 +49,8 @@ pub fn classify_issue_tier(kind: &str, repairable: bool) -> &'static str {
         | "dialogue_conflict" | "word_boundary_cut" | "black_frame" | "freeze_frame"
         | "unexpected_black" => "trimmable",
         "silent_mouth_suspect" | "static_footstep_mismatch" | "mono_phase_cancellation"
-        | "word_boundary_tight" | "weak_audio" | "weak_video" | "insufficient" => "minor_detail",
+        | "quiet_hf_hiss" | "word_boundary_tight" | "weak_audio" | "weak_video"
+        | "insufficient" => "minor_detail",
         _ if repairable => "trimmable",
         _ => "minor_detail",
     }
@@ -494,19 +495,15 @@ fn spans(project: &ProjectFile) -> Vec<Span> {
     project
         .subtitles
         .iter()
-        .map(|c| Span {
-            start_ms: c.start_ms,
-            end_ms: c.end_ms,
-        })
+        .filter_map(|c| project.shift_interval_for_time_jumps(c.start_ms, c.end_ms))
+        .map(|(start_ms, end_ms)| Span { start_ms, end_ms })
         .chain(
             project
                 .audio_clips
                 .iter()
                 .filter(|c| c.track_id == "a2" && !c.muted && c.volume > 0.)
-                .map(|c| Span {
-                    start_ms: c.start_ms,
-                    end_ms: c.end_ms(),
-                }),
+                .filter_map(|c| project.shift_interval_for_time_jumps(c.start_ms, c.end_ms()))
+                .map(|(start_ms, end_ms)| Span { start_ms, end_ms }),
         )
         .filter(|s| s.end_ms > s.start_ms)
         .collect()
@@ -567,7 +564,19 @@ fn project_shots(p: &ProjectFile, audit: &mut Audit) -> Result<(), EditorError> 
         edges.sort_unstable();
         edges.dedup();
         for (i, t) in edges.windows(2).enumerate() {
-            let mut shot = Shot::new(i + 1, t[0], t[1], fps);
+            let raw_s = (t[0] as f64 * 1000. / fps).round() as u64;
+            let raw_e = (t[1] as f64 * 1000. / fps).round() as u64;
+            let (s_ms, e_ms) = p
+                .shift_interval_for_time_jumps(raw_s, raw_e)
+                .unwrap_or_else(|| {
+                    (
+                        p.shift_ms_for_time_jumps(raw_s),
+                        p.shift_ms_for_time_jumps(raw_e),
+                    )
+                });
+            let s_f = frame(s_ms);
+            let e_f = frame(e_ms).max(s_f + 1);
+            let mut shot = Shot::new(i + 1, s_f, e_f, fps);
             shot.retimed = modified
                 .iter()
                 .any(|&(a, b)| frame(a) < t[1] && t[0] < frame(b));

@@ -795,7 +795,7 @@ pub async fn editor_analyze_script(
         crate::editor_core::script_analysis::analyze_active(
             &server, &project_id, expected_revision, &source_name, &script_text,
         ).map_err(map_editor_err)
-    }).await.map_err(|_| "本机 Codex 剧本分析中断，请重试".to_owned())?
+    }).await.map_err(|_| "本机剧本分析中断，请重试".to_owned())?
 }
 
 #[tauri::command]
@@ -1967,6 +1967,21 @@ pub async fn editor_score_separate(
     })
     .await
     .map_err(|e| format!("云端音频分离线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_score_separate_local(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    params: Value,
+) -> Result<EditorActionResult, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_active_rpc(&server, "score.separate_local", params, true)
+    })
+    .await
+    .map_err(|e| format!("本地音频分离线程异常: {e}"))?
 }
 
 #[tauri::command]

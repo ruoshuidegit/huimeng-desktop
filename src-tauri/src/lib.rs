@@ -687,6 +687,7 @@ pub fn run() {
             editor_bridge::editor_score_import,
             editor_bridge::editor_score_profiles,
             editor_bridge::editor_score_separate,
+            editor_bridge::editor_score_separate_local,
             editor_bridge::editor_export_stems,
             editor_bridge::editor_export_clips_zip,
             editor_bridge::editor_list_projects,

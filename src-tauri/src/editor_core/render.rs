@@ -3,7 +3,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::draft::merge_intervals;
-use super::ffmpeg::{make_command, parse_silence_and_loudnorm, probe_media, FfmpegTools};
+use super::ffmpeg::{make_command, parse_loudnorm_stats, parse_silence_and_loudnorm, probe_media, FfmpegTools, LoudnormStats};
+
+/// 构建与在线端对齐的两遍线性 loudnorm 滤镜（TP=-2.8 dBTP）；无有效测值时返回 acopy 避免抬高静音底噪。
+pub fn build_two_pass_loudnorm_filter(target_lufs: f64, stats: Option<LoudnormStats>) -> String {
+    let target = target_lufs.clamp(-24.0, -10.0);
+    match stats {
+        Some(s) if s.input_i > -60.0
+            && s.input_tp.is_finite()
+            && s.input_lra.is_finite()
+            && s.input_thresh.is_finite()
+            && s.target_offset.is_finite() =>
+        {
+            format!(
+                "loudnorm=I={target:.1}:TP=-2.8:LRA=11:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true:print_format=none",
+                s.input_i, s.input_tp, s.input_lra, s.input_thresh, s.target_offset
+            )
+        }
+        _ => "acopy".to_string(),
+    }
+}
 use super::{artwork, styles::{Frame, Motion, pages}};
 use super::model::{
     AudioClip, EditorError, GainPoint, ProjectFile,
@@ -295,7 +314,7 @@ fn picture_sampling(clip: &TrackClip, source_fps: f64, fps: f64, target_frames: 
     format!("setpts=(PTS-STARTPTS)/{speed:.4},fps={fps:.3}")
 }
 
-fn build_time_jump_overlay(
+pub(super) fn build_time_jump_overlay(
     tj: &super::model::TimeJumpInsert,
     card_start: u64,
     card_end: u64,
@@ -554,9 +573,35 @@ fn compose_with_policy(
         }
         ms.saturating_add(extra)
     };
+    if !inserted_shifts_ms.is_empty() {
+        let project_clips = |clips: &mut Vec<super::model::AudioClip>| {
+            *clips = clips
+                .drain(..)
+                .filter_map(|mut clip| {
+                    let (s, e) = project.shift_interval_for_time_jumps(clip.start_ms, clip.end_ms())?;
+                    clip.start_ms = s;
+                    clip.duration_ms = e - s;
+                    Some(clip)
+                })
+                .collect();
+        };
+        project_clips(&mut dub_clips);
+        project_clips(&mut bgm_clips);
+        project_clips(&mut ambient_clips);
+        project_clips(&mut sfx_action_clips);
+        project_clips(&mut sfx_cue_clips);
+    }
     let rendered_total_ms = project.rendered_total_duration_ms();
+    let audio_finish_preset =
+        super::audio_finish::AudioFinishPreset::from_option(mix.audio_finish_preset.as_deref());
+    let dialogue_space_filter = super::audio_finish::DialogueSpaceFilter::from_option(
+        mix.dialogue_space_filter.as_deref(),
+    );
+    let ambient_lpf_hz = super::audio_finish::resolve_ambient_lpf_hz(&mix);
+    let cut_denoise_chain = super::audio_finish::build_cut_denoise_chain(audio_finish_preset);
 
     let mut filters: Vec<String> = Vec::new();
+    let mut pass1_audio_filters: Vec<String> = Vec::new();
     let mut video_inputs = String::new();
     let mut video_concat_count = 0usize;
     let mut original_inputs = String::new();
@@ -593,14 +638,16 @@ fn compose_with_policy(
                 };
                 let tempo = format_atempo_chain(speed);
                 let timing = super::ffmpeg::clip_audio_timing(&ordered_clips, i);
-                filters.push(format!(
-                    "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{timing}[a{i}]"
-                ));
+                let line = format!(
+                    "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{cut_denoise_chain}{timing}[a{i}]"
+                );
+                pass1_audio_filters.push(line);
             } else {
                 let dur_s = (clip.duration_ms + super::ffmpeg::clip_gap_ms(&ordered_clips, i)) as f64 / 1000.0;
-                filters.push(format!(
+                let line = format!(
                     "anullsrc=r=48000:cl=stereo:d={dur_s:.3}[a{i}]"
-                ));
+                );
+                pass1_audio_filters.push(line);
             }
             original_inputs.push_str(&format!("[a{i}]"));
             original_concat_count += 1;
@@ -615,7 +662,8 @@ fn compose_with_policy(
             total_video_frames = total_video_frames.saturating_add(b_frames);
             if has_original_audio {
                 let b_dur_s = b_ms as f64 / 1000.0;
-                filters.push(format!("anullsrc=r=48000:cl=stereo:d={b_dur_s:.3}[ab{i}]"));
+                let line = format!("anullsrc=r=48000:cl=stereo:d={b_dur_s:.3}[ab{i}]");
+                pass1_audio_filters.push(line);
                 original_inputs.push_str(&format!("[ab{i}]"));
                 original_concat_count += 1;
             }
@@ -627,7 +675,8 @@ fn compose_with_policy(
         "{video_inputs}concat=n={video_concat_count}:v=1:a=0,setpts=N/({fps:.3}*TB)[vcat]"
     ));
     if has_original_audio {
-        filters.push(format!("{original_inputs}concat=n={original_concat_count}:v=0:a=1[acat]"));
+        let line = format!("{original_inputs}concat=n={original_concat_count}:v=0:a=1[acat]");
+        pass1_audio_filters.push(line);
     }
 
     let mut current_v_label = "vcat".to_string();
@@ -737,8 +786,9 @@ fn compose_with_policy(
         Ok(())
     };
     for (idx,ov) in project.overlays.iter().enumerate() {
-        let ov_start = shift_after_jumps(ov.start_ms);
-        let ov_end = shift_after_jumps(ov.end_ms);
+        let Some((ov_start, ov_end)) = project.shift_interval_for_time_jumps(ov.start_ms, ov.end_ms) else {
+            continue;
+        };
         let suppressed = jump_black_after.iter().any(|(i, (_, b_ms, tj))| {
             tj.dedupe_scene_card
                 && ov.slot_type == "plot_caption"
@@ -769,10 +819,13 @@ fn compose_with_policy(
     }
     if project.packaging.subtitle_enabled {
         for (idx,cue) in project.subtitles.iter().enumerate() {
+            let Some((sub_start, sub_end)) = project.shift_interval_for_time_jumps(cue.start_ms, cue.end_ms) else {
+                continue;
+            };
             let spec=project.packaging.subtitle(&cue.role)?;
             let mut display_cue = cue.clone();
-            display_cue.start_ms = shift_after_jumps(cue.start_ms);
-            display_cue.end_ms = shift_after_jumps(cue.end_ms);
+            display_cue.start_ms = sub_start;
+            display_cue.end_ms = sub_end;
             display_cue.text = project.packaging.apply_subtitle_display(&cue.text);
             for (page,line) in pages(&display_cue,frame.metrics(&spec).2).iter().enumerate() {
                 add_layer(artwork::subtitle(&frame,line,&spec)?,format!("sub_{idx:03}_{page}.png"))?;
@@ -820,35 +873,41 @@ fn compose_with_policy(
         Vec::new()
     };
 
+    let verified_dialogue_spans = super::audio_finish::resolve_verified_dialogue_spans(
+        project,
+        tools,
+        &shift_after_jumps,
+    )?;
+    let dialogue_eq_chain = super::audio_finish::build_verified_dialogue_filter_chain(
+        audio_finish_preset,
+        dialogue_space_filter,
+        &verified_dialogue_spans,
+    );
+
     if has_original_audio {
         let orig_vol = a1_vol.clamp(0.0, 3.0);
-        filters.push(build_smooth_duck_filter(
+        let line = build_smooth_duck_filter(
             &dub_spans,
             orig_vol,
             mix.duck_gain,
-        ));
+        );
+        if dialogue_eq_chain.is_empty() {
+            pass1_audio_filters.push(line);
+        } else {
+            let raw_line = line
+                .strip_suffix("[aorig]")
+                .map(|prefix| format!("{prefix}[aorig_raw]"))
+                .unwrap_or(line);
+            let eq_line = format!(
+                "[aorig_raw]{}[aorig]",
+                dialogue_eq_chain.trim_start_matches(',')
+            );
+            pass1_audio_filters.push(raw_line);
+            pass1_audio_filters.push(eq_line);
+        }
         audio_buses.push("[aorig]".to_string());
     }
 
-    if !inserted_shifts_ms.is_empty() {
-        for clip in &mut dub_clips {
-            clip.start_ms = shift_after_jumps(clip.start_ms);
-        }
-        for clip in &mut ambient_clips {
-            clip.start_ms = shift_after_jumps(clip.start_ms);
-        }
-        for clip in &mut sfx_action_clips {
-            clip.start_ms = shift_after_jumps(clip.start_ms);
-        }
-        for clip in &mut sfx_cue_clips {
-            clip.start_ms = shift_after_jumps(clip.start_ms);
-        }
-    }
-    let mut dub_clips = dub_clips;
-    let mut ambient_clips = ambient_clips;
-    let mut sfx_action_clips = sfx_action_clips;
-    let mut sfx_cue_clips = sfx_cue_clips;
-    let _ = (&mut dub_clips, &mut ambient_clips, &mut sfx_action_clips, &mut sfx_cue_clips);
     let ducking = super::dialogue::Ducking::for_export(project, tools)?;
     let mut build_bus = |clips: &[AudioClip], track_vol: f64, prefix: &str, bus_label: &str| {
         let mut labels = Vec::new();
@@ -877,37 +936,71 @@ fn compose_with_policy(
                 String::new()
             };
             let tag = format!("{prefix}_{idx}");
-            filters.push(format!(
+            let line = format!(
                 "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{auto_filter},volume={vol:.3}{delay}[{tag}]"
-            ));
+            );
+            pass1_audio_filters.push(line);
             labels.push(format!("[{tag}]"));
         }
         if labels.len() == 1 {
-            filters.push(format!("{}anull[{bus_label}]", labels[0]));
+            let line = format!("{}anull[{bus_label}]", labels[0]);
+            pass1_audio_filters.push(line);
         } else if labels.len() > 1 {
-            filters.push(format!(
+            let line = format!(
                 "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[{bus_label}]",
                 labels.concat(),
                 labels.len()
-            ));
+            );
+            pass1_audio_filters.push(line);
         }
         !labels.is_empty()
     };
 
-    if build_bus(&dub_clips, a2_vol, "dub", "adub") {
-        audio_buses.push("[adub]".to_string());
-    }
+    let sep_dub_needs_eq = !has_original_audio
+        && !dialogue_eq_chain.is_empty()
+        && dub_clips
+            .iter()
+            .any(|c| c.stem_origin.as_deref() == Some("separated"));
+    let sep_dub_emitted = if sep_dub_needs_eq {
+        build_bus(&dub_clips, a2_vol, "dub", "adub_raw")
+    } else {
+        if build_bus(&dub_clips, a2_vol, "dub", "adub") {
+            audio_buses.push("[adub]".to_string());
+        }
+        false
+    };
     if build_bus(&bgm_clips, a3_vol, "bgm", "abgm") {
         audio_buses.push("[abgm]".to_string());
     }
-    if build_bus(&ambient_clips, a4_vol, "amb", "aamb") {
-        audio_buses.push("[aamb]".to_string());
-    }
+    let ambient_raw_lpf = if let Some(lpf_hz) = ambient_lpf_hz {
+        build_bus(&ambient_clips, a4_vol, "amb", "aamb_raw").then_some(lpf_hz)
+    } else {
+        if build_bus(&ambient_clips, a4_vol, "amb", "aamb") {
+            audio_buses.push("[aamb]".to_string());
+        }
+        None
+    };
     if build_bus(&sfx_action_clips, a5_vol, "sfxa", "asfxa") {
         audio_buses.push("[asfxa]".to_string());
     }
     if build_bus(&sfx_cue_clips, a6_vol, "sfxc", "asfxc") {
         audio_buses.push("[asfxc]".to_string());
+    }
+    if sep_dub_emitted {
+        let eq_line = format!(
+            "[adub_raw]{}[adub]",
+            dialogue_eq_chain.trim_start_matches(',')
+        );
+        pass1_audio_filters.push(eq_line);
+        audio_buses.push("[adub]".to_string());
+    }
+    if let Some(lpf_hz) = ambient_raw_lpf {
+        let lpf_line = format!(
+            "[aamb_raw]{}[aamb]",
+            super::audio_finish::build_ambient_glue_filter(Some(lpf_hz)).trim_start_matches(',')
+        );
+        pass1_audio_filters.push(lpf_line);
+        audio_buses.push("[aamb]".to_string());
     }
     if let (Some(sfx_p), Some(freeze_ms), Some(ep)) = (
         ending_sfx_path.as_ref(),
@@ -927,26 +1020,141 @@ fn compose_with_policy(
                 String::new()
             };
             let delay = if start_ms > 0 { format!(",adelay={start_ms}:all=1") } else { String::new() };
-            filters.push(format!(
+            let line = format!(
                 "[{in_idx}:a]atrim=0:{avail_s:.3},asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fade_expr},volume={gain_lin:.4}{delay}[aendsfx]"
-            ));
+            );
+            pass1_audio_filters.push(line);
             audio_buses.push("[aendsfx]".to_string());
         }
     }
 
     let has_any_output_audio = !audio_buses.is_empty();
     let total_s = rendered_total_ms.max(100) as f64 / 1000.0;
-    if audio_buses.len() == 1 {
-        filters.push(format!(
-            "{}apad=whole_dur={total_s:.3},atrim=0:{total_s:.3},loudnorm=I={target_lufs:.1}:TP=-1.5:LRA=11[aout]",
-            audio_buses[0]
-        ));
-    } else if audio_buses.len() > 1 {
-        filters.push(format!(
-            "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:level=0:latency=1,apad=whole_dur={total_s:.3},atrim=0:{total_s:.3},loudnorm=I={target_lufs:.1}:TP=-1.5:LRA=11[aout]",
-            audio_buses.concat(),
-            audio_buses.len()
-        ));
+    let mut mastered_audio_input: Option<PathBuf> = None;
+    if has_any_output_audio {
+        if audio_finish_preset == super::audio_finish::AudioFinishPreset::CinemaVocal {
+            // P3-b: 单次 FFmpeg 按总线导出 f32le PCM，纯 Rust DSP 做四段声码器抑振 + M/S 中置让位 + <120Hz 相位锚定。
+            let mut bus_dump_filters = pass1_audio_filters.clone();
+            let mut bus_outputs: Vec<(String, PathBuf)> = Vec::new();
+            for bus_bracket in &audio_buses {
+                let tag = bus_bracket.trim_matches(|c| c == '[' || c == ']').to_string();
+                let p = overlay_dir.join(format!("bus_{tag}.f32"));
+                bus_dump_filters.push(format!(
+                    "[{tag}]apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}[{tag}_p]"
+                ));
+                bus_outputs.push((tag, p));
+            }
+            struct TempBusGuard(Vec<PathBuf>);
+            impl Drop for TempBusGuard {
+                fn drop(&mut self) {
+                    for p in &self.0 {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+            let _bus_guard = TempBusGuard(bus_outputs.iter().map(|(_, p)| p.clone()).collect());
+            let dump_script = overlay_dir.join("bus_dump_filter.txt");
+            fs::write(&dump_script, bus_dump_filters.join(";\n"))
+                .map_err(|e| EditorError::io_error(format!("写入分轨导出滤镜失败: {e}")))?;
+            let mut dump_cmd = make_command(&tools.ffmpeg_bin);
+            dump_cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+            for p in &input_paths {
+                dump_cmd.arg("-i").arg(p);
+            }
+            dump_cmd
+                .arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin))
+                .arg(&dump_script);
+            for (tag, p) in &bus_outputs {
+                dump_cmd
+                    .args(["-map", &format!("[{tag}_p]"), "-vn", "-f", "f32le", "-ac", "2", "-ar", "48000"])
+                    .arg(p);
+            }
+            let dump_out = dump_cmd
+                .output()
+                .map_err(|e| EditorError::io_error(format!("执行分轨 PCM 导出失败: {e}")))?;
+            if !dump_out.status.success() {
+                let stderr = String::from_utf8_lossy(&dump_out.stderr);
+                return Err(EditorError::io_error(format!(
+                    "分轨 PCM 导出失败: {}",
+                    stderr.chars().take(320).collect::<String>()
+                )));
+            }
+
+            let mut bus_paths = super::audio_finish::MasterBusPaths::default();
+            for (tag, p) in &bus_outputs {
+                match tag.as_str() {
+                    "aorig" => bus_paths.orig = Some(p.clone()),
+                    "adub" => bus_paths.dub = Some(p.clone()),
+                    "abgm" => bus_paths.bgm = Some(p.clone()),
+                    "aamb" => bus_paths.amb = Some(p.clone()),
+                    _ => bus_paths.extra.push(p.clone()),
+                }
+            }
+            let total_frames = ((total_s * super::audio_finish::DSP_SAMPLE_RATE as f64).round() as usize).max(1);
+            let mastered_wav = overlay_dir.join("mastered_pre_norm.wav");
+            super::audio_finish::master_buses_pcm_f32(
+                &bus_paths,
+                &verified_dialogue_spans,
+                total_frames,
+                &mastered_wav,
+            )?;
+            for (_, p) in &bus_outputs {
+                let _ = fs::remove_file(p);
+            }
+
+            let pass1_stats = make_command(&tools.ffmpeg_bin)
+                .args(["-hide_banner", "-loglevel", "info", "-i"])
+                .arg(&mastered_wav)
+                .args([
+                    "-vn",
+                    "-af",
+                    &format!("loudnorm=I={target_lufs:.1}:TP=-2.8:LRA=11:print_format=json"),
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| parse_loudnorm_stats(&String::from_utf8_lossy(&out.stderr)));
+            let norm_filter = build_two_pass_loudnorm_filter(target_lufs, pass1_stats);
+            let master_in_idx = input_paths.len() + graphic_inputs.len();
+            filters.push(format!("[{master_in_idx}:a]{norm_filter}[aout]"));
+            mastered_audio_input = Some(mastered_wav);
+        } else {
+            let pre_norm = if audio_buses.len() == 1 {
+                format!("{}apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}", audio_buses[0])
+            } else {
+                format!(
+                    "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98:level=0:latency=1,apad=whole_dur={total_s:.3},atrim=0:{total_s:.3}",
+                    audio_buses.concat(),
+                    audio_buses.len()
+                )
+            };
+            filters.extend(pass1_audio_filters.iter().cloned());
+            // 先只跑纯音频 Pass 1 获取实测响度，再在最终导出图中使用 linear=true 两遍线性归一化（TP=-2.8 dBTP）。
+            pass1_audio_filters.push(format!(
+                "{pre_norm},loudnorm=I={target_lufs:.1}:TP=-2.8:LRA=11:print_format=json[aout]"
+            ));
+            let pass1_script = overlay_dir.join("audio_pass1_filter.txt");
+            let pass1_stats = fs::write(&pass1_script, pass1_audio_filters.join(";\n"))
+                .ok()
+                .and_then(|_| {
+                    let mut cmd = make_command(&tools.ffmpeg_bin);
+                    cmd.args(["-hide_banner", "-loglevel", "info"]);
+                    for p in &input_paths {
+                        cmd.arg("-i").arg(p);
+                    }
+                    cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin))
+                        .arg(&pass1_script)
+                        .args(["-map", "[aout]", "-vn", "-f", "null", "-"]);
+                    cmd.output().ok()
+                })
+                .filter(|out| out.status.success())
+                .and_then(|out| parse_loudnorm_stats(&String::from_utf8_lossy(&out.stderr)));
+            let norm_filter = build_two_pass_loudnorm_filter(target_lufs, pass1_stats);
+            filters.push(format!("{pre_norm},{norm_filter}[aout]"));
+        }
     }
 
     // 在最终编码前分流，只存逐镜核验所需的小画面和 PCM，不再拼接整条时间线。
@@ -974,10 +1182,13 @@ fn compose_with_policy(
             }
             cmd.arg("-i").arg(path);
         }
+        if let Some(ref master_wav) = mastered_audio_input {
+            cmd.arg("-i").arg(master_wav);
+        }
         cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(&filter_script_path);
         cmd.args(["-map", "[export_v]"]);
         if has_any_output_audio {
-            cmd.args(["-map", "[export_a]", "-c:a", "aac", "-b:a", "192k"]);
+            cmd.args(["-map", "[export_a]", "-c:a", "aac", "-b:a", "320k"]);
         }
         cmd.args(build_encoder_args(enc));
         if let Some(ref tid) = export_policy.trace_id {
@@ -1046,10 +1257,10 @@ fn compose_with_policy(
         _ => !probed.has_audio,
     };
 
-    let mono_phase_warnings = if probed.has_audio {
-        super::shot_sound::scan_file_mono_phase(tools, &clean_out)
+    let audio_qc = if probed.has_audio {
+        super::shot_sound::scan_file_audio_qc(tools, &clean_out)
     } else {
-        Vec::new()
+        super::shot_sound::AudioQcScan::default()
     };
 
     let report = RenderReport {
@@ -1061,7 +1272,9 @@ fn compose_with_policy(
         true_peak_dbtp,
         encoder_used,
         audit_passed: duration_ok && lufs_ok,
-        mono_phase_warnings,
+        mono_phase_warnings: audio_qc.mono_phase_warnings,
+        quiet_hf_hiss_p10_dbfs: audio_qc.quiet_hf_hiss_p10_dbfs,
+        hf_hiss_warning: audio_qc.hf_hiss_warning,
     };
     Ok(report)
 }
@@ -1189,8 +1402,9 @@ fn burn_text_layers_with_policy(
     };
 
     for (idx, ov) in project.overlays.iter().enumerate() {
-        let ov_start = shift_after_jumps(ov.start_ms);
-        let ov_end = shift_after_jumps(ov.end_ms);
+        let Some((ov_start, ov_end)) = project.shift_interval_for_time_jumps(ov.start_ms, ov.end_ms) else {
+            continue;
+        };
         let suppressed = jump_black_after.iter().any(|(i, (b_ms, tj))| {
             tj.dedupe_scene_card
                 && ov.slot_type == "plot_caption"
@@ -1226,10 +1440,13 @@ fn burn_text_layers_with_policy(
     }
     if project.packaging.subtitle_enabled {
         for (idx, cue) in project.subtitles.iter().enumerate() {
+            let Some((sub_start, sub_end)) = project.shift_interval_for_time_jumps(cue.start_ms, cue.end_ms) else {
+                continue;
+            };
             let spec = project.packaging.subtitle(&cue.role)?;
             let mut display_cue = cue.clone();
-            display_cue.start_ms = shift_after_jumps(cue.start_ms);
-            display_cue.end_ms = shift_after_jumps(cue.end_ms);
+            display_cue.start_ms = sub_start;
+            display_cue.end_ms = sub_end;
             display_cue.text = project.packaging.apply_subtitle_display(&cue.text);
             for (page, line) in pages(&display_cue, frame.metrics(&spec).2).iter().enumerate() {
                 add_layer(artwork::subtitle(&frame, line, &spec)?, format!("sub_{idx:03}_{page}.png"))?;
@@ -1568,6 +1785,191 @@ mod tests {
     }
 
     #[test]
+    fn p3a_audio_finish_pre_mix_render_e2e() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = match super::super::ffmpeg::resolve_ffmpeg_tools() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let src = dir.path().join("speech_like.mp4");
+        let amb = dir.path().join("amb_room.wav");
+        let st_src = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=0x182838:s=160x90:r=30:d=1.6",
+                "-f", "lavfi", "-i", "sine=frequency=320:sample_rate=48000:duration=1.6",
+                "-af", "volume=0.35",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ac", "2", "-ar", "48000", "-shortest",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(st_src.success());
+        let st_amb = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.05:sample_rate=48000:duration=1.6",
+                "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
+            ])
+            .arg(&amb)
+            .status()
+            .unwrap();
+        assert!(st_amb.success());
+
+        let asset = probe_media(&tools, &src).unwrap();
+        let mut proj = super::super::model::init_project_from_media_list(
+            Some("P3aAudioFinish".into()),
+            vec![asset],
+        )
+        .unwrap();
+        proj.subtitles.push(super::super::model::SubtitleCue {
+            cue_id: "sub_p3a".into(),
+            start_ms: 100,
+            end_ms: 1400,
+            text: "测试对白精修".into(),
+            role: "dialogue".into(),
+            typo_hint: None,
+        });
+        proj.audio_clips.push(AudioClip {
+            clip_id: "amb_p3a".into(),
+            track_id: "a4".into(),
+            label: "环境床".into(),
+            path: amb.display().to_string(),
+            start_ms: 0,
+            duration_ms: 1600,
+            source_in_ms: 0,
+            source_duration_ms: 1600,
+            speed: 1.0,
+            volume: 0.25,
+            muted: false,
+            locked: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            gain_points: Vec::new(),
+            subtitle_cue_id: None,
+            voice_name: None,
+            provider: None,
+            stem_origin: Some("library".into()),
+            waveform_peaks: Vec::new(),
+        });
+
+        let out_default = dir.path().join("out_default.mp4");
+        let rep_default = render_project_mp4(&tools, &mut proj, &out_default, dir.path(), None).unwrap();
+        assert!(out_default.is_file());
+        assert!(rep_default.decoded_duration_ms > 1000);
+
+        proj.audio_mix.audio_finish_preset = Some("gentle_denoise".into());
+        proj.audio_mix.dialogue_space_filter = Some("phone".into());
+        proj.audio_mix.ambient_bed_lpf_hz = Some(480);
+        let out_polished = dir.path().join("out_polished.mp4");
+        let rep_polished = render_project_mp4(&tools, &mut proj, &out_polished, dir.path(), None).unwrap();
+        assert!(out_polished.is_file());
+        assert!(rep_polished.decoded_duration_ms.abs_diff(rep_default.decoded_duration_ms) <= 150);
+    }
+
+    #[test]
+    fn p3b_cinema_vocal_per_bus_dsp_render_e2e() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = match super::super::ffmpeg::resolve_ffmpeg_tools() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let src = dir.path().join("voc_src.mp4");
+        let bgm = dir.path().join("bgm_bed.wav");
+        let amb = dir.path().join("amb_room.wav");
+        let st_src = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=0x142230:s=160x90:r=30:d=1.6",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.6",
+                "-af", "volume=0.35",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ac", "2", "-ar", "48000", "-shortest",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(st_src.success());
+        let st_bgm = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=1200:sample_rate=48000:duration=1.6",
+                "-af", "volume=0.25",
+                "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
+            ])
+            .arg(&bgm)
+            .status()
+            .unwrap();
+        assert!(st_bgm.success());
+        let st_amb = make_command(&tools.ffmpeg_bin)
+            .args([
+                "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.04:sample_rate=48000:duration=1.6",
+                "-c:a", "pcm_s16le", "-ac", "2", "-ar", "48000",
+            ])
+            .arg(&amb)
+            .status()
+            .unwrap();
+        assert!(st_amb.success());
+
+        let asset = probe_media(&tools, &src).unwrap();
+        let mut proj = super::super::model::init_project_from_media_list(
+            Some("P3bCinemaVocal".into()),
+            vec![asset],
+        )
+        .unwrap();
+        proj.subtitles.push(super::super::model::SubtitleCue {
+            cue_id: "sub_p3b".into(),
+            start_ms: 100,
+            end_ms: 1400,
+            text: "测试影院人声母带".into(),
+            role: "dialogue".into(),
+            typo_hint: None,
+        });
+        for (cid, tid, path, vol) in [
+            ("bgm_p3b", "a3", bgm.display().to_string(), 0.4),
+            ("amb_p3b", "a4", amb.display().to_string(), 0.2),
+        ] {
+            proj.audio_clips.push(AudioClip {
+                clip_id: cid.into(),
+                track_id: tid.into(),
+                label: cid.into(),
+                path,
+                start_ms: 0,
+                duration_ms: 1600,
+                source_in_ms: 0,
+                source_duration_ms: 1600,
+                speed: 1.0,
+                volume: vol,
+                muted: false,
+                locked: false,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                gain_points: Vec::new(),
+                subtitle_cue_id: None,
+                voice_name: None,
+                provider: None,
+                stem_origin: Some("library".into()),
+                waveform_peaks: Vec::new(),
+            });
+        }
+        proj.audio_mix.audio_finish_preset = Some("cinema_vocal".into());
+        let out = dir.path().join("out_p3b.mp4");
+        let rep = render_project_mp4(&tools, &mut proj, &out, dir.path(), None).unwrap();
+        assert!(out.is_file());
+        assert!(rep.integrated_lufs.is_some());
+        assert!(
+            rep.decoded_duration_ms.abs_diff(proj.rendered_total_duration_ms()) <= 350,
+            "decoded={} expected={}",
+            rep.decoded_duration_ms,
+            proj.rendered_total_duration_ms()
+        );
+    }
+
+    #[test]
     fn export_security_policy_watermark_and_trace_metadata_e2e() {
         let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() else {
             return;
@@ -1754,5 +2156,30 @@ mod tests {
         };
         let layer = artwork::card(&frame, &ov, false).unwrap();
         assert!(layer.image.height > layer.image.width);
+    }
+
+    #[test]
+    fn two_pass_loudnorm_filter_uses_linear_tp_28_and_skips_silence() {
+        let silent = build_two_pass_loudnorm_filter(-16.0, None);
+        assert_eq!(silent, "acopy");
+
+        let stats = LoudnormStats {
+            input_i: -18.5,
+            input_tp: -2.1,
+            input_lra: 7.4,
+            input_thresh: -29.0,
+            target_offset: 0.4,
+        };
+        let f = build_two_pass_loudnorm_filter(-16.0, Some(stats));
+        assert!(f.contains("TP=-2.8"));
+        assert!(f.contains("linear=true"));
+        assert!(f.contains("measured_I=-18.50"));
+
+        let parsed = parse_loudnorm_stats(
+            r#"[Parsed_loudnorm] {"input_i":"-18.50","input_tp":"-2.10","input_lra":"7.40","input_thresh":"-29.00","target_offset":"0.40"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.input_i, -18.5);
+        assert!(parse_loudnorm_stats(r#"{"input_i":"-inf","input_tp":"-inf","input_lra":"0","input_thresh":"-70","target_offset":"0"}"#).is_none());
     }
 }

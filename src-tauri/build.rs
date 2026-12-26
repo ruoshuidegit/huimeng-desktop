@@ -49,6 +49,64 @@ fn encrypt_styles_snapshot() {
     fs::write(out_dir.join("timeline_styles_key.rs"), key_rs).expect("写入样式密钥分片失败");
 }
 
+fn encrypt_score_rules_snapshot() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let rules_path = manifest_dir.join("src/editor_core/score_rules.json");
+    println!("cargo:rerun-if-changed={}", rules_path.display());
+
+    let plain = fs::read(&rules_path).expect("读取 score_rules.json 失败");
+    let rules_json: serde_json::Value =
+        serde_json::from_slice(&plain).expect("解析 score_rules.json 失败");
+    let profile_ids: std::collections::HashSet<&str> = rules_json["profiles"]
+        .as_array()
+        .expect("score_rules.json 缺少 profiles 数组")
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    for req_id in ["daily", "resolve", "reversal", "standoff", "ambush", "vigilance"] {
+        assert!(
+            profile_ids.contains(req_id),
+            "score_rules.json 缺少必需配乐模板: {req_id}"
+        );
+    }
+    assert!(
+        rules_json["genre_arrangements"]["fallback"].is_object(),
+        "score_rules.json 缺少 genre_arrangements.fallback"
+    );
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(&plain).expect("压缩配乐规则快照失败");
+    let mut payload = encoder.finish().expect("结束配乐规则快照压缩失败");
+
+    let rng = SystemRandom::new();
+    let mut key_bytes = [0u8; 32];
+    let mut mask_a = [0u8; 32];
+    let mut nonce_bytes = [0u8; 12];
+    rng.fill(&mut key_bytes).expect("生成配乐规则加密密钥失败");
+    rng.fill(&mut mask_a).expect("生成配乐规则密钥掩码失败");
+    rng.fill(&mut nonce_bytes).expect("生成配乐规则加密随机数失败");
+
+    let mut mask_b = [0u8; 32];
+    for i in 0..32 {
+        mask_b[i] = key_bytes[i] ^ mask_a[i];
+    }
+
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("初始化配乐规则加密器失败");
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    key.seal_in_place_append_tag(nonce, Aad::from(b"hm-score-rules-v1"), &mut payload)
+        .expect("加密配乐规则快照失败");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    fs::write(out_dir.join("score_rules.enc"), &payload).expect("写入加密配乐规则快照失败");
+
+    let key_rs = format!(
+        "const SCORE_RULES_KEY_MASK_A: [u8; 32] = {mask_a:?};\n\
+         const SCORE_RULES_KEY_MASK_B: [u8; 32] = {mask_b:?};\n\
+         const SCORE_RULES_NONCE: [u8; 12] = {nonce_bytes:?};\n"
+    );
+    fs::write(out_dir.join("score_rules_key.rs"), key_rs).expect("写入配乐规则密钥分片失败");
+}
+
 fn validate_sha256_hex(raw: &str, name: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     assert!(
@@ -195,6 +253,7 @@ fn generate_security_manifest() {
 
 fn main() {
     encrypt_styles_snapshot();
+    encrypt_score_rules_snapshot();
     generate_ffmpeg_manifest();
     generate_security_manifest();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

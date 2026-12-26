@@ -26,3 +26,6 @@ dist-ssr
 # Python
 __pycache__/
 *.py[cod]
+
+# Bundled ONNX model weights (fetched/staged at release time, not tracked in Git)
+src-tauri/resources/models/*.onnx

@@ -281,8 +281,9 @@ pub fn export_with_styles(
             None => false,
         }
     };
+    let fps = if project.fps > 1.0 { project.fps } else { 30.0 };
     let resolved_jumps = project.resolved_time_jumps();
-    let mut jump_black_after: HashMap<usize, (u64, super::model::TimeJumpInsert)> = HashMap::new();
+    let mut jump_black_after: HashMap<usize, (u64, u64, super::model::TimeJumpInsert)> = HashMap::new();
     let mut inserted_shifts_ms: Vec<(u64, u64)> = Vec::new();
     for (j_idx, tj) in &resolved_jumps {
         if *j_idx + 1 >= ordered_clips.len() {
@@ -290,9 +291,9 @@ pub fn export_with_styles(
         }
         let gap = ordered_clips[*j_idx + 1].start_ms.saturating_sub(ordered_clips[*j_idx].end_ms());
         if gap < tj.black_duration_ms {
-            let b_frames = ((tj.black_duration_ms as f64) * project.fps / 1000.0).round().max(1.0) as u64;
-            let b_ms = (b_frames as f64 * 1000.0 / project.fps).round() as u64;
-            jump_black_after.insert(*j_idx, (b_ms, tj.clone()));
+            let b_frames = ((tj.black_duration_ms as f64) * fps / 1000.0).round().max(1.0) as u64;
+            let b_ms = (b_frames as f64 * 1000.0 / fps).round() as u64;
+            jump_black_after.insert(*j_idx, (b_frames, b_ms, tj.clone()));
             inserted_shifts_ms.push((ordered_clips[*j_idx].end_ms(), b_ms));
         }
     }
@@ -374,8 +375,8 @@ pub fn export_with_styles(
         };
 
         let _ = arcname;
-        let start_us = frame_us(clip.start_ms, project.fps).saturating_add(insert_shift_us);
-        let end_us = frame_us(clip.end_ms(), project.fps).saturating_add(insert_shift_us);
+        let start_us = frame_us(clip.start_ms, fps).saturating_add(insert_shift_us);
+        let end_us = frame_us(clip.end_ms(), fps).saturating_add(insert_shift_us);
         let duration_us = end_us.saturating_sub(start_us);
         if start_us < cursor_us || duration_us == 0 || source_used_us == 0 {
             return Err(EditorError::invalid_input("主轨存在重叠或不足一帧的片段，请核对切点后导出"));
@@ -423,8 +424,8 @@ pub fn export_with_styles(
             }
         }));
 
-        if let Some((b_ms, tj)) = jump_black_after.get(&idx) {
-            let b_us = b_ms.saturating_mul(1000);
+        if let Some((b_frames, _b_ms, _tj)) = jump_black_after.get(&idx) {
+            let b_us = (*b_frames as f64 * 1_000_000.0 / fps).round() as u64;
             let b_name = format!("black_{idx}.png");
             let b_path = video_res_dir.join(&b_name);
             write_solid_black_png(&b_path, frame.width, frame.height)?;
@@ -461,15 +462,16 @@ pub fn export_with_styles(
             }));
             cursor_us = cursor_us.saturating_add(b_us);
             insert_shift_us = insert_shift_us.saturating_add(b_us);
-            let _ = tj;
         }
     }
 
-    if let Some(ep) = project.ending_preset.as_ref().filter(|e| e.enabled && cursor_us > 0) {
-        let freeze_frames = ((ep.freeze_duration_ms.clamp(200, 3000) as f64) * project.fps / 1000.0)
-            .round()
-            .max(1.0);
-        let freeze_us = (freeze_frames * 1_000_000.0 / project.fps).round() as u64;
+    let ending_freeze_start_us: Option<u64> =
+        if let Some(ep) = project.ending_preset.as_ref().filter(|e| e.enabled && cursor_us > 0) {
+            let freeze_start = cursor_us;
+            let freeze_frames = ((ep.freeze_duration_ms.clamp(200, 3000) as f64) * fps / 1000.0)
+                .round()
+                .max(1.0);
+            let freeze_us = (freeze_frames * 1_000_000.0 / fps).round() as u64;
         let f_name = "ending_freeze.png".to_string();
         let f_path = video_res_dir.join(&f_name);
         if let Some(last_clip) = ordered_clips.last() {
@@ -530,7 +532,10 @@ pub fn export_with_styles(
             "track_render_index": 0
         }));
         cursor_us = cursor_us.saturating_add(freeze_us);
-    }
+        Some(freeze_start)
+    } else {
+        None
+    };
 
     if frame.packaging.subtitle_enabled {
         let anchor_locked = frame.packaging.anchor_locked();
@@ -538,16 +543,19 @@ pub fn export_with_styles(
         let (dlg_px, dlg_margin, _) = frame.metrics(&dlg_spec);
         let fixed_h = (dlg_px * 1.45).round() as i32;
         for cue in &project.subtitles {
+            let Some((s_ms, e_ms)) = project.shift_interval_for_time_jumps(cue.start_ms, cue.end_ms) else {
+                continue;
+            };
             let spec=frame.packaging.subtitle(&cue.role)?;
             let (px,margin,limit)=frame.metrics(&spec);
             let size=(8.0*px.round()/(0.05*frame.width.min(frame.height) as f32)) as f64;
             let mut display_cue = cue.clone();
-            display_cue.start_ms = shift_ms(cue.start_ms);
-            display_cue.end_ms = shift_ms(cue.end_ms);
+            display_cue.start_ms = s_ms;
+            display_cue.end_ms = e_ms;
             display_cue.text = frame.packaging.apply_subtitle_display(&cue.text);
             for line in styles::pages(&display_cue,limit) {
-                let end=frame_us(line.end_ms, project.fps).min(cursor_us);
-                let start=frame_us(line.start_ms, project.fps);
+                let end=frame_us(line.end_ms, fps).min(cursor_us);
+                let start=frame_us(line.start_ms, fps);
                 if end<=start {continue;}
                 let idx=text_segments.len();
                 let id=stable_uuid(&project.project_id,&format!("jy:tmat:{}:{idx}",cue.cue_id));
@@ -584,23 +592,22 @@ pub fn export_with_styles(
         }
     }
 
-    for (idx, ov) in project.overlays.iter().enumerate() {
+    let mut push_overlay = |idx_tag: String, ov: &super::model::OverlayItem, overlaps: bool| -> Result<(), EditorError> {
         let start=ov.start_ms.saturating_mul(1000);
         let end=ov.end_ms.saturating_mul(1000).min(cursor_us);
-        if end<=start {continue;}
-        let overlaps=project.subtitles.iter().any(|s|s.start_ms<ov.end_ms && s.end_ms>ov.start_ms);
+        if end<=start {return Ok(());}
         let layer=artwork::card(&frame,ov,overlaps)?;
         let (w,h)=(layer.image.width,layer.image.height);
         let transform=canvas_px_to_jianying_transform(layer.x,layer.y,w as i32,h as i32,frame.width,frame.height);
-        let id=stable_uuid(&project.project_id,&format!("jy:ovmat:{}:{idx}",ov.overlay_id));
+        let id=stable_uuid(&project.project_id,&format!("jy:ovmat:{}:{idx_tag}",ov.overlay_id));
         let mut refs=Vec::new();
         let mut scale=1.;
         if graphic {
-            let name=format!("overlay-{idx:04}.png");
+            let name=format!("overlay-{idx_tag}.png");
             let path=draft_dir.join("Resources/overlay").join(&name);
             layer.image.save_png(&path)?;
             total_bytes+=fs::metadata(&path).map_err(|e|EditorError::io_error(e.to_string()))?.len();
-            let speed=stable_uuid(&project.project_id,&format!("jy:ovspeed:{idx}"));
+            let speed=stable_uuid(&project.project_id,&format!("jy:ovspeed:{idx_tag}"));
             videos.push(json!({
                 "id":id,"type":"photo","material_name":name,"width":w,"height":h,"duration":end-start,
                 "path":format!("{JIANYING_PATH_PLACEHOLDER}/Resources/overlay/{name}"),"has_audio":false,
@@ -619,12 +626,45 @@ pub fn export_with_styles(
             }));
         }
         overlay_segments.push(json!({
-            "id":stable_uuid(&project.project_id,&format!("jy:ovseg:{}:{idx}",ov.overlay_id)),
+            "id":stable_uuid(&project.project_id,&format!("jy:ovseg:{}:{idx_tag}",ov.overlay_id)),
             "material_id":id,"extra_material_refs":refs,"speed":1.0,"volume":0.0,
             "source_timerange":{"start":0,"duration":end-start},"target_timerange":{"start":start,"duration":end-start},
             "visible":true,"track_render_index":2,"clip":{"scale":{"x":scale,"y":scale},"rotation":0.0,
                 "flip":{"horizontal":false,"vertical":false},"transform":transform}
         }));
+        Ok(())
+    };
+    for (idx, ov) in project.overlays.iter().enumerate() {
+        let Some((ov_start, ov_end)) = project.shift_interval_for_time_jumps(ov.start_ms, ov.end_ms) else {
+            continue;
+        };
+        let suppressed = jump_black_after.iter().any(|(i, (_b_frames, b_ms, tj))| {
+            tj.dedupe_scene_card
+                && ov.slot_type == "plot_caption"
+                && {
+                    let b_end = shift_ms(ordered_clips[*i].end_ms());
+                    let b_start = b_end.saturating_sub(*b_ms);
+                    ov_start >= b_start.saturating_sub(500) && ov_start <= b_end.saturating_add(500)
+                }
+        });
+        if suppressed { continue; }
+        let mut shifted_ov = ov.clone();
+        shifted_ov.start_ms = ov_start;
+        shifted_ov.end_ms = ov_end;
+        let overlaps=project.subtitles.iter().any(|s|s.start_ms<ov.end_ms && s.end_ms>ov.start_ms);
+        push_overlay(format!("{idx:04}"), &shifted_ov, overlaps)?;
+    }
+    for (i, (_b_frames, b_ms, tj)) in &jump_black_after {
+        let b_end = shift_ms(ordered_clips[*i].end_ms());
+        let b_start = b_end.saturating_sub(*b_ms);
+        let (card_start, card_end) = if tj.mode == "cinematic_title_card" {
+            (b_start, b_end)
+        } else {
+            (b_end, b_end.saturating_add(tj.card_duration_ms))
+        };
+        if let Some(card_ov) = super::render::build_time_jump_overlay(tj, card_start, card_end) {
+            push_overlay(format!("tj-{i:04}"), &card_ov, false)?;
+        }
     }
 
     let mut tracks = vec![json!({
@@ -657,9 +697,17 @@ pub fn export_with_styles(
     }
     ordered_audio.sort_by_key(|c| (c.track_id.clone(), c.start_ms, c.clip_id.clone()));
     for (idx, aclip) in ordered_audio.iter().enumerate() {
-        let aligned_start_ms = if aclip.track_id == "a3" { aclip.start_ms } else { shift_ms(aclip.start_ms) };
+        let Some((aligned_start_ms, aligned_end_ms)) =
+            project.shift_interval_for_time_jumps(aclip.start_ms, aclip.end_ms())
+        else {
+            continue;
+        };
+        let aligned_dur_ms = aligned_end_ms.saturating_sub(aligned_start_ms);
+        let mut shifted_aclip = aclip.clone();
+        shifted_aclip.start_ms = aligned_start_ms;
+        shifted_aclip.duration_ms = aligned_dur_ms;
         let start_us = aligned_start_ms.saturating_mul(1000);
-        let duration_us = aclip.duration_ms.saturating_mul(1000).min(cursor_us.saturating_sub(start_us));
+        let duration_us = aligned_dur_ms.saturating_mul(1000).min(cursor_us.saturating_sub(start_us));
         if duration_us == 0 { continue; }
         let src_path = Path::new(&aclip.path);
         if !src_path.is_file() {
@@ -730,7 +778,7 @@ pub fn export_with_styles(
             "speed": aclip.speed,
             "volume": vol,
             "visible": true,
-            "common_keyframes": ducking.keyframes(aclip, vol, duration_us/1000),
+            "common_keyframes": ducking.keyframes(&shifted_aclip, vol, duration_us/1000),
             "track_render_index": match aclip.track_id.as_str() {
                 "a3" => 4,
                 "a4" => 5,
@@ -748,11 +796,58 @@ pub fn export_with_styles(
         }
     }
 
+    if let (Some(ep), Some(freeze_start_us)) = (
+        project.ending_preset.as_ref().filter(|e| e.enabled),
+        ending_freeze_start_us,
+    ) {
+        if let Some(sfx_raw) = ep.ending_sfx_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let src_path = Path::new(sfx_raw);
+            if src_path.is_file() {
+                let start_ms = ((freeze_start_us / 1000) as i64 + ep.ending_sfx_offset_ms).max(0) as u64;
+                let start_us = start_ms.saturating_mul(1000);
+                let avail_us = cursor_us.saturating_sub(start_us);
+                if avail_us > 0 {
+                    let ext = src_path.extension().and_then(|s| s.to_str()).unwrap_or("wav");
+                    let name = format!("ending_sfx.{ext}");
+                    let dst = audio_res_dir.join(&name);
+                    fs::copy(src_path, &dst)
+                        .map_err(|err| EditorError::io_error(format!("复制片尾音效到草稿失败: {err}")))?;
+                    total_bytes += fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+                    let mid = stable_uuid(&project.project_id, "jy:amat:ending_sfx");
+                    let speed_id = stable_uuid(&project.project_id, "jy:aspeed:ending_sfx");
+                    audios.push(json!({
+                        "id": mid,
+                        "name": name,
+                        "path": format!("{JIANYING_PATH_PLACEHOLDER}/Resources/audio/{name}"),
+                        "type": "music",
+                        "duration": avail_us,
+                        "local_material_id": mid,
+                        "music_id": mid,
+                        "category_name": "sfx_cue"
+                    }));
+                    speeds.push(json!({"id": speed_id, "mode": 0, "speed": 1.0, "type": "speed"}));
+                    let gain_lin = 10f64.powf(ep.ending_sfx_gain_db.clamp(-24.0, 6.0) / 20.0).clamp(0.0, 5.0);
+                    sfx_cue_segments.push(json!({
+                        "id": stable_uuid(&project.project_id, "jy:aseg:ending_sfx"),
+                        "material_id": mid,
+                        "extra_material_refs": [speed_id],
+                        "source_timerange": {"start": 0, "duration": avail_us},
+                        "target_timerange": {"start": start_us, "duration": avail_us},
+                        "speed": 1.0,
+                        "volume": gain_lin,
+                        "visible": true,
+                        "track_render_index": 7
+                    }));
+                }
+            }
+        }
+    }
+
     push_layers(&mut tracks, &project.project_id, if graphic {"video"} else {"text"}, &overlay_segments);
     if continuous_audio {
         let original_id = stable_uuid(&project.project_id, "jy:original:material");
         let speed_id = stable_uuid(&project.project_id, "jy:original:speed");
-        let duration = project.total_duration_ms() * 1000;
+        let duration = project.rendered_total_duration_ms() * 1000;
         let used = duration.min(cursor_us);
         total_bytes += fs::metadata(&original_path)
             .map_err(|_| EditorError::io_error("无法核实剪映连续原声素材"))?.len();
