@@ -98,10 +98,13 @@ jobs:
           workspaces: './src-tauri -> target'
           key: ${{ matrix.arch }}
 
-      - name: 安装依赖并验证前端
+      - name: 安装依赖并验证前端与脚本
         run: |
           npm ci
           npm run build
+          node --test scripts/*.test.mjs
+          python -m unittest discover -s scripts -p "test_*.py" -v
+          python -m unittest discover -s scripts/security -p "test_*.py" -v
 
       - name: 安装 FFmpeg（用于媒体单测）
         run: |
@@ -121,6 +124,18 @@ jobs:
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
 
+      - name: 缓存 MRX 音频分离模型
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources/models/mrx.int8.onnx
+          key: mrx-model-d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424
+
+      - name: 拉取并校验 MRX 音频分离模型
+        env:
+          HM_MRX_MODEL_URL: ${{ vars.HM_MRX_MODEL_URL }}
+        run: |
+          python scripts/fetch-mrx-model.py
+
       - name: Rust 测试
         run: |
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p hm-security-core
@@ -139,10 +154,11 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
           HM_TLS_SPKI_PINS: ${{ vars.HM_TLS_SPKI_PINS || secrets.HM_TLS_SPKI_PINS }}
           HM_LEASE_PUBKEY_B64: ${{ vars.HM_LEASE_PUBKEY_B64 || secrets.HM_LEASE_PUBKEY_B64 }}
+          HM_SIGNING_MODE: ${{ vars.HM_SIGNING_MODE || 'preview' }}
         run: |
           python scripts/signing/prepare-signing-env.py \
             --platform '${{ matrix.os }}' \
-            --mode preview \
+            --mode "${HM_SIGNING_MODE:-preview}" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: 构建正式安装包和更新签名
@@ -160,38 +176,108 @@ jobs:
           HM_LEASE_KEY_EPOCH: ${{ vars.HM_LEASE_KEY_EPOCH || '1' }}
           HM_APPLE_TEAM_ID: ${{ vars.HM_APPLE_TEAM_ID || secrets.HM_APPLE_TEAM_ID }}
           HM_WINDOWS_PUBLISHER_SHA256: ${{ vars.HM_WINDOWS_PUBLISHER_SHA256 || secrets.HM_WINDOWS_PUBLISHER_SHA256 }}
+          HM_WINDOWS_FFMPEG_URL: ${{ vars.HM_WINDOWS_FFMPEG_URL }}
+          HM_WINDOWS_FFMPEG_SHA256: ${{ vars.HM_WINDOWS_FFMPEG_SHA256 }}
+          HM_MACOS_AARCH64_FFMPEG_URL: ${{ vars.HM_MACOS_AARCH64_FFMPEG_URL }}
+          HM_MACOS_AARCH64_FFMPEG_SHA256: ${{ vars.HM_MACOS_AARCH64_FFMPEG_SHA256 }}
+          HM_MACOS_X64_FFMPEG_URL: ${{ vars.HM_MACOS_X64_FFMPEG_URL }}
+          HM_MACOS_X64_FFMPEG_SHA256: ${{ vars.HM_MACOS_X64_FFMPEG_SHA256 }}
           HM_REQUIRE_RELEASE_ANCHORS: ${{ steps.signing.outputs.require_anchors == 'true' && '1' || '0' }}
           BUILD_FEATURES: ${{ steps.signing.outputs.features || 'commercial-gui' }}
+          SIGNED_BUILD: ${{ steps.signing.outputs.signed }}
         run: |
           test -n "$TAURI_SIGNING_PRIVATE_KEY" || { echo '缺少更新签名密钥'; exit 1; }
+          if [ -n "$HM_LEASE_PUBKEY_B64" ]; then
+            export HM_REQUIRE_RELEASE_ANCHORS=1
+          fi
+          OVERRIDE_CFG="$RUNNER_TEMP/tauri-override.json"
           if [ "$RUNNER_OS" = macOS ]; then
             for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
-              if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-                MAC_IDENTITY="$APPLE_SIGNING_IDENTITY"
-                npm run tauri build -- --target "$TARGET" \
-                  --features "$BUILD_FEATURES" \
-                  --config "{\"bundle\":{\"macOS\":{\"signingIdentity\":\"$MAC_IDENTITY\",\"entitlements\":\"entitlements.plist\",\"hardenedRuntime\":true}}}" \
-                  -- --no-default-features
-                # 正式证书接入后取消下方注释以执行 Apple 公证与票据装订：
-                # xcrun notarytool submit ... --wait && xcrun stapler staple ...
+              rm -rf src-tauri/resources/bin
+              if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+                FF_URL="$HM_MACOS_AARCH64_FFMPEG_URL"
+                FF_SHA="$HM_MACOS_AARCH64_FFMPEG_SHA256"
               else
-                unset APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8
-                npm run tauri build -- --target "$TARGET" \
-                  --features "$BUILD_FEATURES" \
-                  --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}' \
-                  -- --no-default-features
+                FF_URL="$HM_MACOS_X64_FFMPEG_URL"
+                FF_SHA="$HM_MACOS_X64_FFMPEG_SHA256"
               fi
+              python scripts/fetch-ffmpeg.py --platform macos --url "$FF_URL" --sha256 "$FF_SHA" --optional
+              HAS_FFMPEG=0
+              if [ -f src-tauri/resources/bin/ffmpeg ] && [ -f src-tauri/resources/bin/ffprobe ]; then
+                HAS_FFMPEG=1
+              fi
+              python - "$OVERRIDE_CFG" "$SIGNED_BUILD" "${APPLE_SIGNING_IDENTITY:-}" "$HAS_FFMPEG" <<'PY'
+          import json, sys
+          cfg_path, signed, identity, has_ff = sys.argv[1:]
+          bundle = {}
+          if signed == "true":
+              bundle["macOS"] = {
+                  "signingIdentity": identity,
+                  "entitlements": "entitlements.plist",
+                  "hardenedRuntime": True,
+              }
+          else:
+              bundle["macOS"] = {"signingIdentity": "-"}
+          if has_ff == "1":
+              bundle["resources"] = {
+                  "resources/models/mrx.int8.onnx": "models/mrx.int8.onnx",
+                  "resources/bin/ffmpeg": "bin/ffmpeg",
+                  "resources/bin/ffprobe": "bin/ffprobe",
+              }
+          with open(cfg_path, "w", encoding="utf-8") as fh:
+              json.dump({"bundle": bundle}, fh)
+          PY
+              if [ "$SIGNED_BUILD" != "true" ]; then
+                unset APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8
+              fi
+              npm run tauri build -- --target "$TARGET" \
+                --features "$BUILD_FEATURES" \
+                --config "$OVERRIDE_CFG" \
+                -- --no-default-features
+              # 正式证书接入后在此执行 Apple 公证与票据装订：
+              # xcrun notarytool submit ... --wait && xcrun stapler staple ...
               codesign --verify --deep --strict "src-tauri/target/$TARGET/release/bundle/macos/"*.app
               python scripts/security/audit-release-binary.py \
                 --binary "src-tauri/target/$TARGET/release/huimeng-desktop" \
                 --bundle-dir "src-tauri/target/$TARGET/release/bundle/macos"
+              rm -rf src-tauri/resources/bin
             done
           else
-            # 取得 Windows Authenticode OV/EV 证书后在此解包 WINDOWS_CERT_PFX 并接入 signtool + RFC3161 时间戳签名。
-            npm run tauri build -- --features "$BUILD_FEATURES" --bundles nsis -- --no-default-features
+            rm -rf src-tauri/resources/bin
+            python scripts/fetch-ffmpeg.py --platform windows --url "$HM_WINDOWS_FFMPEG_URL" --sha256 "$HM_WINDOWS_FFMPEG_SHA256" --optional
+            HAS_FFMPEG=0
+            if [ -f src-tauri/resources/bin/ffmpeg.exe ] && [ -f src-tauri/resources/bin/ffprobe.exe ]; then
+              HAS_FFMPEG=1
+            fi
+            python - "$OVERRIDE_CFG" "$SIGNED_BUILD" "$HAS_FFMPEG" <<'PY'
+          import json, sys
+          cfg_path, signed, has_ff = sys.argv[1:]
+          bundle = {}
+          if signed == "true":
+              bundle["windows"] = {
+                  "signCommand": {
+                      "cmd": "python",
+                      "args": ["scripts/signing/sign-windows.py", "%1"],
+                  }
+              }
+          if has_ff == "1":
+              bundle["resources"] = {
+                  "resources/models/mrx.int8.onnx": "models/mrx.int8.onnx",
+                  "resources/bin/ffmpeg.exe": "bin/ffmpeg.exe",
+                  "resources/bin/ffprobe.exe": "bin/ffprobe.exe",
+              }
+          with open(cfg_path, "w", encoding="utf-8") as fh:
+              json.dump({"bundle": bundle}, fh)
+          PY
+            npm run tauri build -- \
+              --features "$BUILD_FEATURES" \
+              --bundles nsis \
+              --config "$OVERRIDE_CFG" \
+              -- --no-default-features
             python scripts/security/audit-release-binary.py \
               --binary "src-tauri/target/release/huimeng-desktop.exe" \
               --bundle-dir "src-tauri/target/release/bundle/nsis"
+            rm -rf src-tauri/resources/bin
           fi
 
       - name: 收集正式发布资产

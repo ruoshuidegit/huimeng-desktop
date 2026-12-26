@@ -1,0 +1,115 @@
+name: Desktop CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  verify:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            os: macos
+          - runner: windows-latest
+            os: windows
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: ci-${{ matrix.os }}
+
+      - name: 安装依赖并验证前端与脚本
+        run: |
+          npm ci
+          npm run build
+          node --test scripts/*.test.mjs
+          python -m unittest discover -s scripts -p "test_*.py" -v
+          python -m unittest discover -s scripts/security -p "test_*.py" -v
+
+      - name: 安装 FFmpeg（用于媒体单测）
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+            fi
+          else
+            if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+              choco install ffmpeg --no-progress
+            fi
+            if [ -d "/c/ProgramData/chocolatey/bin" ]; then
+              export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+              echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+            fi
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
+      - name: 缓存 MRX 音频分离模型
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources/models/mrx.int8.onnx
+          key: mrx-model-d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424
+
+      - name: 拉取并校验 MRX 音频分离模型
+        env:
+          HM_MRX_MODEL_URL: ${{ vars.HM_MRX_MODEL_URL }}
+        run: |
+          python scripts/fetch-mrx-model.py
+
+      - name: Rust 测试
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p hm-security-core
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui --lib
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features commercial-gui,strict-signature-check --lib
+
+      - name: 编译商业 Release 二进制并静态审计
+        env:
+          HM_LEASE_PUBKEY_B64: ${{ vars.HM_LEASE_PUBKEY_B64 || secrets.HM_LEASE_PUBKEY_B64 }}
+          HM_LEASE_KEY_EPOCH: ${{ vars.HM_LEASE_KEY_EPOCH || '1' }}
+        run: |
+          if [ -n "$HM_LEASE_PUBKEY_B64" ]; then
+            export HM_REQUIRE_RELEASE_ANCHORS=1
+          fi
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml \
+            --no-default-features --features commercial-gui --bin huimeng-desktop
+          if [ "$RUNNER_OS" = macOS ]; then
+            BIN="src-tauri/target/release/huimeng-desktop"
+          else
+            BIN="src-tauri/target/release/huimeng-desktop.exe"
+          fi
+          python scripts/security/audit-release-binary.py --binary "$BIN"

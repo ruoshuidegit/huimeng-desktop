@@ -27,5 +27,6 @@ dist-ssr
 __pycache__/
 *.py[cod]
 
-# Bundled ONNX model weights (fetched/staged at release time, not tracked in Git)
+# Bundled ONNX model weights & optional FFmpeg binaries (staged at build/release time, not tracked in Git)
 src-tauri/resources/models/*.onnx
+src-tauri/resources/bin/
