@@ -1325,6 +1325,21 @@ export default function LocalEditor() {
         setLivePointer(event.payload);
       },
     );
+    const unlistenBridgePromise = listen<{
+      bridge_enabled: boolean;
+      ipc_port: number;
+    }>("local-editor-bridge-state", (event) => {
+      if (!active) return;
+      setBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              agent_bridge_enabled: event.payload.bridge_enabled,
+              ipc_port: event.payload.ipc_port,
+            }
+          : prev,
+      );
+    });
     const unlistenPromise = listen<{
       project_path: string | null;
       project: ProjectFile | null;
@@ -1377,6 +1392,7 @@ export default function LocalEditor() {
       active = false;
       void unlistenAuthPromise.then((unlisten) => unlisten());
       void unlistenLivePromise.then((unlisten) => unlisten());
+      void unlistenBridgePromise.then((unlisten) => unlisten());
       void unlistenPromise.then((unlisten) => unlisten());
     };
   }, [loadBootstrap, refreshScoreStatus, refreshProjects, notifyOk]);
@@ -7739,7 +7755,7 @@ export default function LocalEditor() {
             </button>
           </div>
           <p className="hm-dialog-desc">
-            外部智能体统一通过 <code>huimeng-cli</code>（唯一 Skill）经本机回环接口与桌面端实时协同，不再写入独立 <code>hm-edit</code> Skill。开启后重启客户端会自动以新临时令牌恢复联动；关闭开关或退出登录会立即吊销本地会话令牌，仅关闭剪辑子窗口不断开联动。
+            外部智能体统一通过 <code>huimeng-cli</code>（唯一 Skill）经本机回环接口与桌面端实时协同，不再写入独立 <code>hm-edit</code> Skill。已登录且具备有效权益时默认自动开启联动；若手动关闭则会记住偏好并立即吊销本地会话令牌，退出登录同样立即吊销令牌，仅关闭剪辑子窗口不断开联动。
           </p>
 
           <section className="hm-snippet-block">

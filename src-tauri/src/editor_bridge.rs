@@ -228,15 +228,19 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
     let auth = cloud::current_cloud_auth_status_local();
     let site_origin = resolve_bridge_site_origin(&auth);
     server.update_bridge_identity(auth.user.as_ref().map(|u| u.id), site_origin.clone());
-    let restored = try_restore_persisted_bridge(&server, &auth);
+    let restored = if is_bridge_auto_enable_allowed() {
+        try_restore_persisted_bridge(&server, &auth)
+    } else {
+        if server.is_bridge_enabled() {
+            server.disable_bridge();
+        }
+        false
+    };
     let _ = crate::editor_core::server::write_local_engine_manifest(
         server.is_bridge_enabled(),
         site_origin.as_deref(),
     );
-    if !restored
-        && auth.logged_in
-        && crate::editor_core::server::read_bridge_preference().is_some_and(|p| p.enabled)
-    {
+    if !restored && auth.logged_in && is_bridge_auto_enable_allowed() {
         let boot_app = app.clone();
         tauri::async_runtime::spawn(async move {
             let proxy = current_proxy_url(&boot_app);
@@ -248,7 +252,20 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
     Ok(EditorBridgeState { server, preview_audio: Default::default(), export_watch: Default::default() })
 }
 
-/// 异步租约刷新完成后尝试按既有持久化偏好恢复本机联动并同步 `local-engine.json`。
+/// 通知剪辑窗口本机联动开关与端口最新状态，使界面指示灯和开关实时同步。
+pub fn emit_bridge_state_event(app: &AppHandle, server: &LocalServerHandle) {
+    let enabled = server.is_bridge_enabled();
+    let _ = app.emit_to(
+        LOCAL_EDITOR_WINDOW,
+        "local-editor-bridge-state",
+        json!({
+            "bridge_enabled": enabled,
+            "ipc_port": if enabled { server.port } else { 0 },
+        }),
+    );
+}
+
+/// 异步租约刷新完成后尝试自动启用/恢复本机联动，并同步 `local-engine.json` 与剪辑窗口状态。
 pub fn sync_bridge_after_lease_refresh(app: &AppHandle) {
     let Some(bridge) = app.try_state::<EditorBridgeState>() else {
         return;
@@ -262,30 +279,38 @@ pub fn sync_bridge_after_lease_refresh(app: &AppHandle) {
         bridge.server.is_bridge_enabled(),
         site_origin.as_deref(),
     );
+    emit_bridge_state_event(app, &bridge.server);
 }
 
-/// 仅当用户此前已显式开启过本机联动，且当前登录态与权益租约仍有效时，在重启/登录时生成新临时令牌自动恢复联动。
-/// 全新安装或未主动开启时永远保持关闭，严格遵守商业版默认关闭门禁。
+/// 仅当用户从未手动关闭本机联动（无偏好文件或偏好为开启）时允许自动启用；
+/// 一旦用户在界面手动关闭（`enabled: false`），重启或刷新租约时均尊重该关闭选择。
+pub fn is_bridge_auto_enable_allowed_with(
+    pref: Option<&crate::editor_core::server::AgentBridgePreference>,
+) -> bool {
+    !pref.is_some_and(|p| !p.enabled)
+}
+
+pub fn is_bridge_auto_enable_allowed() -> bool {
+    let pref = crate::editor_core::server::read_bridge_preference();
+    is_bridge_auto_enable_allowed_with(pref.as_ref())
+}
+
+/// 已登录且具备有效 `local_agent_bridge` 权益租约时默认自动开启本机联动（生成全新随机 0600 令牌）；
+/// 未登录、缺少权益或用户手动关闭过开关时保持关闭（`/api/rpc` 返回 403，不写会话令牌）。
 pub fn try_restore_persisted_bridge(
     server: &LocalServerHandle,
     auth: &cloud::CloudAuthStatus,
 ) -> bool {
-    let Some(pref) = crate::editor_core::server::read_bridge_preference() else {
-        return false;
-    };
-    if !pref.enabled {
+    let pref = crate::editor_core::server::read_bridge_preference();
+    if !is_bridge_auto_enable_allowed_with(pref.as_ref()) {
         return false;
     }
-    let site_origin = resolve_bridge_site_origin(auth).or(pref.site_origin);
+    let site_origin = resolve_bridge_site_origin(auth)
+        .or_else(|| pref.as_ref().and_then(|p| p.site_origin.clone()));
     let mut account_uid = auth.user.as_ref().map(|u| u.id);
     if cfg!(feature = "commercial-gui") {
         if !auth.logged_in {
             return false;
-        }
-        if let (Some(pref_uid), Some(cur_uid)) = (pref.account_uid, account_uid) {
-            if pref_uid != cur_uid {
-                return false;
-            }
         }
         if crate::editor_core::entitlement::require_commercial_feature("local_agent_bridge").is_err() {
             return false;
@@ -2679,7 +2704,7 @@ pub async fn editor_cloud_logout(
 ) -> Result<CloudAuthStatus, String> {
     require_editor_window(&window)?;
     state.server.disable_bridge();
-    let _ = crate::editor_core::server::write_bridge_preference(false, None, None);
+    emit_bridge_state_event(&app, &state.server);
     let (status, prev_uid, prev_base) = cloud::cloud_logout_with_prev().map_err(map_editor_err)?;
     let handle = app.clone();
     let notify_status = status.clone();
@@ -2988,5 +3013,26 @@ mod tests {
             serde_json::from_str(include_str!("../capabilities/local-editor.json")).unwrap();
         assert!(cap.get("remote").is_none());
         assert_eq!(cap["windows"], json!([LOCAL_EDITOR_WINDOW]));
+    }
+
+    #[test]
+    fn bridge_auto_enable_defaults_on_and_respects_manual_opt_out() {
+        assert!(is_bridge_auto_enable_allowed_with(None));
+        let opted_in = crate::editor_core::server::AgentBridgePreference {
+            schema_version: 1,
+            enabled: true,
+            account_uid: Some(4),
+            site_origin: Some("https://tapxflow.com".into()),
+            updated_at: "2026-12-27T00:00:00Z".into(),
+        };
+        assert!(is_bridge_auto_enable_allowed_with(Some(&opted_in)));
+        let opted_out = crate::editor_core::server::AgentBridgePreference {
+            schema_version: 1,
+            enabled: false,
+            account_uid: None,
+            site_origin: None,
+            updated_at: "2026-12-27T00:00:00Z".into(),
+        };
+        assert!(!is_bridge_auto_enable_allowed_with(Some(&opted_out)));
     }
 }

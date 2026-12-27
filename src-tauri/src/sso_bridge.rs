@@ -211,6 +211,7 @@ pub fn emit_cloud_auth_changed(app: &AppHandle, status: &CloudAuthStatus) {
                 origin.as_deref(),
             );
         }
+        crate::editor_bridge::emit_bridge_state_event(app, &bridge.server);
     }
     let _ = app.emit_to(crate::LOCAL_EDITOR_WINDOW, "cloud-auth-changed", status);
 }
