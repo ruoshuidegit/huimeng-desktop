@@ -15,6 +15,15 @@ on:
         required: false
         default: false
         type: boolean
+      macos_runner:
+        description: 'macOS 构建 runner（arm64 队列拥堵时可切换为 macos-15-intel 或 macos-26）'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
 
 permissions:
   contents: read
@@ -59,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: ${{ inputs.macos_runner || 'macos-15' }}
             os: macos
             arch: all
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -107,10 +116,30 @@ jobs:
           python -m unittest discover -s scripts/security -p "test_*.py" -v
 
       - name: 安装 FFmpeg（用于媒体单测）
+        env:
+          HM_MACOS_AARCH64_FFMPEG_URL: ${{ vars.HM_MACOS_AARCH64_FFMPEG_URL }}
+          HM_MACOS_AARCH64_FFMPEG_SHA256: ${{ vars.HM_MACOS_AARCH64_FFMPEG_SHA256 }}
+          HM_MACOS_X64_FFMPEG_URL: ${{ vars.HM_MACOS_X64_FFMPEG_URL }}
+          HM_MACOS_X64_FFMPEG_SHA256: ${{ vars.HM_MACOS_X64_FFMPEG_SHA256 }}
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
             if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-              HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+              if [ "$(uname -m)" = "arm64" ]; then
+                TEST_FF_URL="$HM_MACOS_AARCH64_FFMPEG_URL"
+                TEST_FF_SHA="$HM_MACOS_AARCH64_FFMPEG_SHA256"
+              else
+                TEST_FF_URL="$HM_MACOS_X64_FFMPEG_URL"
+                TEST_FF_SHA="$HM_MACOS_X64_FFMPEG_SHA256"
+              fi
+              if [ -n "$TEST_FF_URL" ] && [ -n "$TEST_FF_SHA" ]; then
+                TEST_FF_DIR="$RUNNER_TEMP/test-ffmpeg"
+                python scripts/fetch-ffmpeg.py --platform macos --url "$TEST_FF_URL" --sha256 "$TEST_FF_SHA" --dest-dir "$TEST_FF_DIR"
+                codesign --force --sign - "$TEST_FF_DIR/ffmpeg" "$TEST_FF_DIR/ffprobe"
+                export PATH="$TEST_FF_DIR:$PATH"
+                echo "$TEST_FF_DIR" >> "$GITHUB_PATH"
+              else
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+              fi
             fi
           else
             if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
@@ -205,7 +234,9 @@ jobs:
               if [ "$HAS_FFMPEG" = "1" ]; then
                 cmp -s src-tauri/resources/bin/ffmpeg "$APP_PATH/Contents/Resources/bin/ffmpeg" || { echo '打包后 ffmpeg 哈希漂移'; exit 1; }
                 cmp -s src-tauri/resources/bin/ffprobe "$APP_PATH/Contents/Resources/bin/ffprobe" || { echo '打包后 ffprobe 哈希漂移'; exit 1; }
-                if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+                HOST_ARCH="$(uname -m)"
+                if { [ "$TARGET" = "aarch64-apple-darwin" ] && [ "$HOST_ARCH" = "arm64" ]; } \
+                  || { [ "$TARGET" = "x86_64-apple-darwin" ] && [ "$HOST_ARCH" = "x86_64" ]; }; then
                   "$APP_PATH/Contents/Resources/bin/ffmpeg" -version | head -n 1
                 fi
               fi
