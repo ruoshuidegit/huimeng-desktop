@@ -718,6 +718,7 @@ mod tests {
                         end_ms: 4500,
                         text: "等到月光落在屋檐上，我们就出发。".into(),
                         role: role.into(),
+                        speaker: None,
                         typo_hint: None,
                     };
                     let lines = pages(&cue, frame.metrics(&style).2);
@@ -805,6 +806,7 @@ mod tests {
             end_ms: 1000,
             text: "累死我了".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         };
         let layer = artwork::subtitle(&frame, &cue, &frame.packaging.subtitle("dialogue").unwrap())

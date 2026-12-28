@@ -731,6 +731,7 @@ mod tests {
             end_ms: 11_000,
             text: "保护区间对白".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         let (beats_ms, downbeats_ms) = build_beat_grid(120.0, 0.0, 20_000);

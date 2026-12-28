@@ -142,6 +142,16 @@ pub fn apply_draft(
     draft_id: &str,
     expected_revision: Option<u64>,
 ) -> Result<EditDraft, EditorError> {
+    apply_draft_with_options(project, draft_id, expected_revision, false)
+}
+
+/// Apply an existing pending draft, optionally rebasing across orthogonal audio/score/mix edits.
+pub fn apply_draft_with_options(
+    project: &mut ProjectFile,
+    draft_id: &str,
+    expected_revision: Option<u64>,
+    allow_rebase: bool,
+) -> Result<EditDraft, EditorError> {
     if let Some(exp) = expected_revision {
         if exp != project.revision {
             return Err(EditorError::revision_conflict(exp, project.revision));
@@ -152,17 +162,38 @@ pub fn apply_draft(
         .iter()
         .position(|d| d.draft_id == draft_id)
         .ok_or_else(|| EditorError::not_found(format!("未找到草案: {draft_id}")))?;
-    let draft = project.pending_drafts[idx].clone();
+    let mut draft = project.pending_drafts[idx].clone();
     if draft.status != DraftStatus::Pending {
         return Err(EditorError::invalid_input(format!(
             "草案 {draft_id} 当前状态不可应用"
         )));
     }
     if draft.base_revision != project.revision {
-        return Err(EditorError::revision_conflict(
-            draft.base_revision,
-            project.revision,
-        ));
+        let can_try_rebase = allow_rebase || expected_revision == Some(project.revision);
+        let orthogonal_ok = if can_try_rebase && draft.base_revision < project.revision {
+            project
+                .undo_stack
+                .iter()
+                .rev()
+                .find(|s| s.revision == draft.base_revision)
+                .is_some_and(|snap| {
+                    serde_json::to_string(&snap.tracks).ok()
+                        == serde_json::to_string(&project.tracks).ok()
+                        && serde_json::to_string(&snap.overlays).ok()
+                            == serde_json::to_string(&project.overlays).ok()
+                        && serde_json::to_string(&snap.subtitles).ok()
+                            == serde_json::to_string(&project.subtitles).ok()
+                })
+        } else {
+            false
+        };
+        if !orthogonal_ok {
+            return Err(EditorError::revision_conflict(
+                draft.base_revision,
+                project.revision,
+            ));
+        }
+        draft.base_revision = project.revision;
     }
 
     let mut candidate = project.clone();
@@ -197,6 +228,7 @@ pub fn apply_draft(
         snapshot.addressed_note_ids = addressed_ids;
     }
     candidate.revision = candidate.revision.saturating_add(1);
+    candidate.pending_drafts[idx].base_revision = draft.base_revision;
     candidate.pending_drafts[idx].status = DraftStatus::Applied;
     candidate.pending_drafts[idx].warnings = warnings;
     candidate.touch();
@@ -581,8 +613,19 @@ fn apply_non_delete_op(
                     remapped_primary_right = Some(right_id.clone());
                 }
 
+                let (left_ve, left_spans) =
+                    super::model::slice_flashback_spans(&clip, 0, left_dur, left_dur);
+                let (right_ve, right_spans) = super::model::slice_flashback_spans(
+                    &clip,
+                    left_dur,
+                    clip.duration_ms,
+                    right_dur,
+                );
                 track.clips[idx].duration_ms = left_dur;
-                let right = TrackClip {
+                track.clips[idx].visual_effect = left_ve;
+                track.clips[idx].flashback_spans = left_spans;
+                let left_ends_fb = super::model::clip_ends_in_flashback(&track.clips[idx]);
+                let mut right = TrackClip {
                     clip_id: right_id,
                     media_id: clip.media_id,
                     label: clip.label,
@@ -598,7 +641,19 @@ fn apply_non_delete_op(
                     flip_horizontal: clip.flip_horizontal,
                     rotation: clip.rotation,
                     cloud_ref: clip.cloud_ref,
+                    transition: None,
+                    transition_duration_ms: None,
+                    visual_effect: right_ve,
+                    flashback_spans: right_spans,
                 };
+                let right_starts_fb = super::model::clip_starts_in_flashback(&right);
+                if left_ends_fb && !right_starts_fb && left_dur.min(right_dur) >= 1200 {
+                    right.transition = Some("fadewhite".to_string());
+                    right.transition_duration_ms = Some(200);
+                } else if !left_ends_fb && right_starts_fb && left_dur.min(right_dur) >= 1200 {
+                    right.transition = Some("fadewhite".to_string());
+                    right.transition_duration_ms = Some(300);
+                }
                 track.clips.insert(idx + 1, right);
                 found = true;
                 break;
@@ -636,6 +691,7 @@ fn apply_non_delete_op(
                 end_ms: *end_ms,
                 text: text.trim().to_string(),
                 role: role.clone().unwrap_or_else(|| "dialogue".to_string()),
+                speaker: None,
                 typo_hint: None,
             };
             if let Some(existing) = project.subtitles.iter_mut().find(|c| c.cue_id == id) {
@@ -742,6 +798,7 @@ fn apply_non_delete_op(
             }
             if let Some(existing) = project.overlays.iter_mut().find(|o| o.overlay_id == id) {
                 *existing = item;
+                project.overlays.sort_by_key(|o| o.start_ms);
             } else {
                 project.overlays.push(item);
                 project.overlays.sort_by_key(|o| o.start_ms);
@@ -1127,7 +1184,11 @@ fn apply_delete_range(
                 let left_dur = del_start - cs;
                 let right_dur = ce - del_end;
                 let mut left = clip.clone();
+                let (l_ve, l_spans) =
+                    super::model::slice_flashback_spans(&clip, 0, left_dur, left_dur);
                 left.duration_ms = left_dur;
+                left.visual_effect = l_ve;
+                left.flashback_spans = l_spans;
 
                 let mut seq = 1usize;
                 let mut right_id = format!("{}_r{}", clip.clip_id, seq);
@@ -1138,6 +1199,12 @@ fn apply_delete_range(
                 existing_ids.insert(right_id.clone());
 
                 let right_src_advance = (((del_end - cs) as f64) * clip.speed.max(0.1)).round() as u64;
+                let (r_ve, r_spans) = super::model::slice_flashback_spans(
+                    &clip,
+                    del_end - cs,
+                    clip.duration_ms,
+                    right_dur,
+                );
                 let right = TrackClip {
                     clip_id: right_id,
                     media_id: clip.media_id.clone(),
@@ -1154,6 +1221,10 @@ fn apply_delete_range(
                     flip_horizontal: clip.flip_horizontal,
                     rotation: clip.rotation,
                     cloud_ref: clip.cloud_ref.clone(),
+                    transition: None,
+                    transition_duration_ms: None,
+                    visual_effect: r_ve,
+                    flashback_spans: r_spans,
                 };
                 if left.duration_ms >= 40 {
                     next_clips.push(left);
@@ -1169,8 +1240,12 @@ fn apply_delete_range(
             }
             if cs < del_start {
                 // Trim right tail of clip.
+                let new_dur = del_start - cs;
+                let (ve, spans) = super::model::slice_flashback_spans(&clip, 0, new_dur, new_dur);
                 let mut trimmed = clip.clone();
-                trimmed.duration_ms = del_start - cs;
+                trimmed.duration_ms = new_dur;
+                trimmed.visual_effect = ve;
+                trimmed.flashback_spans = spans;
                 if trimmed.duration_ms >= 40 {
                     next_clips.push(trimmed);
                 }
@@ -1181,11 +1256,16 @@ fn apply_delete_range(
             } else {
                 // Trim left head of clip and ripple start_ms.
                 let cut_head = del_end - cs;
+                let new_dur = ce - del_end;
                 let src_advance = ((cut_head as f64) * clip.speed.max(0.1)).round() as u64;
+                let (ve, spans) =
+                    super::model::slice_flashback_spans(&clip, cut_head, clip.duration_ms, new_dur);
                 let mut trimmed = clip.clone();
                 trimmed.start_ms = del_start;
                 trimmed.source_in_ms = clip.source_in_ms.saturating_add(src_advance);
-                trimmed.duration_ms = ce - del_end;
+                trimmed.duration_ms = new_dur;
+                trimmed.visual_effect = ve;
+                trimmed.flashback_spans = spans;
                 if trimmed.duration_ms >= 40 {
                     next_clips.push(trimmed);
                 }
@@ -1442,6 +1522,7 @@ mod tests {
             end_ms: 2500,
             text: "你好世界".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         let speech_err = propose_draft(
@@ -2011,6 +2092,10 @@ mod tests {
             flip_horizontal: false,
             rotation: 0,
             cloud_ref: None,
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
         });
         proj.time_jumps.push(TimeJumpInsert {
             insert_id: "tj_s".into(),

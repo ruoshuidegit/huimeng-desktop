@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import logo from "./assets/huimeng.png";
@@ -14,12 +14,20 @@ import {
   MINI_TOOL_REGISTRY,
   publicErr,
   registerMediaHandle,
+  type ClearProjectCacheResponse,
+  type DeleteProjectResponse,
   type DubStatusReport,
   type MiniToolId,
+  type ProjectDeletePlan,
   type ProjectSummary,
   type RecentFileItem,
   type RegisteredMiniTool,
+  type StorageCleanupRequest,
+  type StorageCleanupResponse,
+  type StorageOverview,
 } from "./editorTools";
+import ContextMenu, { type ContextMenuEntry } from "./ContextMenu";
+import { computeDeleteFreedBytes, getRevealInFolderLabel } from "./contextMenuModel";
 import StyleGallery from "./StyleGallery";
 import { AvSync } from "./AvSync";
 import { packs, type StyleChoice } from "./TimelineStyle";
@@ -139,7 +147,28 @@ export default function ProjectHub({
   const [renameTarget, setRenameTarget] = useState<ProjectSummary | null>(null);
   const [renameInput, setRenameInput] = useState<string>("");
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
+  const [deletePlan, setDeletePlan] = useState<ProjectDeletePlan | null>(null);
+  const [deletePlanLoading, setDeletePlanLoading] = useState<boolean>(false);
+  const [deleteCloudCache, setDeleteCloudCache] = useState<boolean>(true);
+  const [deleteError, setDeleteError] = useState<string>("");
+  const deleteInspectSeqRef = useRef<number>(0);
+  const [ctxMenu, setCtxMenu] = useState<
+    | { kind: "project"; item: ProjectSummary; x: number; y: number }
+    | { kind: "archive"; item: RecentFileItem; x: number; y: number }
+    | null
+  >(null);
+  const [storageOverview, setStorageOverview] = useState<StorageOverview | null>(null);
+  const [storageLoading, setStorageLoading] = useState<boolean>(false);
+  const [storageError, setStorageError] = useState<string>("");
+  const storageSeqRef = useRef<number>(0);
+  const [cleanupSelection, setCleanupSelection] = useState<StorageCleanupRequest>({
+    clear_project_caches: true,
+    clear_orphan_cloud_cache: true,
+    clear_orphan_scoring_jobs: true,
+    clear_toolbox_outputs: true,
+  });
   const [localBusy, setLocalBusy] = useState<string | null>(null);
+  const revealLabel = useMemo(() => getRevealInFolderLabel(), []);
   const [cloudAuth, setCloudAuth] = useState<CloudAuthStatus | null>(null);
   const [cloudModalOpen, setCloudModalOpen] = useState<boolean>(false);
   const authVersionRef = useRef<number>(0);
@@ -276,6 +305,49 @@ export default function ProjectHub({
 
   const categorizedTools = useMemo(() => groupToolsByCategory(), []);
 
+  const totalReclaimableCacheBytes = useMemo(
+    () => projects.reduce((sum, item) => sum + (item.cache_bytes || 0), 0),
+    [projects],
+  );
+
+  const selectedCleanupBytes = useMemo(() => {
+    if (!storageOverview) return 0;
+    let total = 0;
+    if (cleanupSelection.clear_project_caches) total += storageOverview.projects_cache_bytes;
+    if (cleanupSelection.clear_orphan_cloud_cache) total += storageOverview.cloud_cache_orphan_bytes;
+    if (cleanupSelection.clear_orphan_scoring_jobs) total += storageOverview.scoring_jobs_orphan_bytes;
+    if (cleanupSelection.clear_toolbox_outputs) total += storageOverview.toolbox_cleanable_bytes;
+    return total;
+  }, [storageOverview, cleanupSelection]);
+
+  const refreshStorageOverview = useCallback(async (silent = false) => {
+    const seq = ++storageSeqRef.current;
+    if (!silent) {
+      setStorageLoading(true);
+      setStorageError("");
+    }
+    try {
+      const ov = await invoke<StorageOverview>("editor_storage_overview");
+      if (storageSeqRef.current === seq) {
+        setStorageOverview(ov);
+        setStorageError("");
+      }
+    } catch (err) {
+      if (storageSeqRef.current === seq && !silent) {
+        setStorageError(publicErr(err, "扫描本地存储占用失败"));
+      }
+    } finally {
+      if (storageSeqRef.current === seq && !silent) {
+        setStorageLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section !== "dubbing") return;
+    void refreshStorageOverview(false);
+  }, [section, refreshStorageOverview]);
+
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = projects.filter((p) => {
@@ -288,17 +360,19 @@ export default function ProjectHub({
     list.sort((a, b) => {
       if (sortBy === "name") return a.name.localeCompare(b.name, "zh-CN");
       if (sortBy === "duration") return b.duration_ms - a.duration_ms;
-      if (sortBy === "size") return b.disk_bytes - a.disk_bytes;
+      if (sortBy === "size") {
+        return b.disk_bytes + (b.cloud_cache_bytes || 0) - (a.disk_bytes + (a.cloud_cache_bytes || 0));
+      }
       return b.modified_secs - a.modified_secs;
     });
     return list;
   }, [projects, filter, sortBy, searchQuery]);
 
-  function openRenameModal(item: ProjectSummary) {
+  const openRenameModal = useCallback((item: ProjectSummary) => {
     setRenameTarget(item);
     setRenameInput(item.name);
     renameDialogRef.current?.showModal();
-  }
+  }, []);
 
   async function submitRename(e: FormEvent) {
     e.preventDefault();
@@ -319,44 +393,228 @@ export default function ProjectHub({
     }
   }
 
-  async function handleDuplicate(item: ProjectSummary) {
-    setLocalBusy("创建副本");
-    try {
-      const dup = await invoke<ProjectSummary>("editor_duplicate_project", {
-        projectPath: item.project_path,
-        newName: null,
-      });
-      await onRefreshProjects();
-      onNotifyOk(`已创建工程副本「${dup.name}」（共享原片，零额外复制视频）`);
-    } catch (err) {
-      onNotifyError(publicErr(err, "复制工程失败"));
-    } finally {
-      setLocalBusy(null);
-    }
-  }
+  const handleDuplicate = useCallback(
+    async (item: ProjectSummary) => {
+      setLocalBusy("创建副本");
+      try {
+        const dup = await invoke<ProjectSummary>("editor_duplicate_project", {
+          projectPath: item.project_path,
+          newName: null,
+        });
+        await onRefreshProjects();
+        onNotifyOk(`已创建工程副本「${dup.name}」（共享原片，零额外复制视频）`);
+      } catch (err) {
+        onNotifyError(publicErr(err, "复制工程失败"));
+      } finally {
+        setLocalBusy(null);
+      }
+    },
+    [onRefreshProjects, onNotifyOk, onNotifyError],
+  );
 
-  function openDeleteConfirm(item: ProjectSummary) {
+  const openDeleteConfirm = useCallback((item: ProjectSummary) => {
+    setCtxMenu(null);
     setDeleteTarget(item);
+    setDeletePlan(null);
+    setDeleteError("");
+    setDeletePlanLoading(true);
+    setDeleteCloudCache(true);
     deleteDialogRef.current?.showModal();
-  }
+    const seq = ++deleteInspectSeqRef.current;
+    void invoke<ProjectDeletePlan>("editor_inspect_project_delete", {
+      projectPath: item.project_path,
+    })
+      .then((plan) => {
+        if (deleteInspectSeqRef.current === seq) {
+          setDeletePlan(plan);
+        }
+      })
+      .catch((err) => {
+        if (deleteInspectSeqRef.current === seq) {
+          setDeleteError(publicErr(err, "读取工程空间信息失败"));
+        }
+      })
+      .finally(() => {
+        if (deleteInspectSeqRef.current === seq) {
+          setDeletePlanLoading(false);
+        }
+      });
+  }, []);
 
   async function confirmDelete() {
     if (!deleteTarget) return;
     const targetName = deleteTarget.name;
+    const purgeCloud = Boolean(
+      deletePlan &&
+        deletePlan.unreadable_sibling_projects === 0 &&
+        deletePlan.exclusive_cloud_cache_bytes > 0 &&
+        deleteCloudCache,
+    );
+    setDeleteError("");
     setLocalBusy("删除工程");
     try {
-      const next = await invoke<ProjectSummary[]>("editor_delete_project", {
+      const res = await invoke<DeleteProjectResponse>("editor_delete_project", {
         projectPath: deleteTarget.project_path,
+        deleteCloudCache: purgeCloud,
       });
-      onProjectsUpdated(next);
+      onProjectsUpdated(res.projects);
       deleteDialogRef.current?.close();
-      onNotifyOk(`已删除工程「${targetName}」（原始视频文件保留在原地）`);
+      if (storageOverview) void refreshStorageOverview(true);
+      const cloudNote =
+        res.deleted_cloud_cache_files > 0
+          ? `（含独占云端缓存 ${res.deleted_cloud_cache_files} 个文件）`
+          : "";
+      onNotifyOk(
+        `已删除工程「${targetName}」，释放 ${formatBytes(res.total_freed_bytes)}${cloudNote}`,
+      );
     } catch (err) {
-      onNotifyError(publicErr(err, "删除工程失败"));
+      setDeleteError(publicErr(err, "删除工程失败"));
     } finally {
       setLocalBusy(null);
     }
   }
+
+  const handleClearProjectCache = useCallback(
+    async (item: ProjectSummary) => {
+      setLocalBusy("清理缓存");
+      try {
+        const res = await invoke<ClearProjectCacheResponse>("editor_clear_project_cache", {
+          projectPath: item.project_path,
+        });
+        onProjectsUpdated(res.projects);
+        if (storageOverview) void refreshStorageOverview(true);
+        if (res.freed_bytes > 0 || res.removed_entries > 0) {
+          onNotifyOk(`已清理「${item.name}」缓存，释放 ${formatBytes(res.freed_bytes)}`);
+        } else {
+          onNotifyOk(`「${item.name}」当前没有可清理的缓存`);
+        }
+      } catch (err) {
+        onNotifyError(publicErr(err, "清理工程缓存失败"));
+      } finally {
+        setLocalBusy(null);
+      }
+    },
+    [onProjectsUpdated, onNotifyOk, onNotifyError, refreshStorageOverview, storageOverview],
+  );
+
+  async function handleCleanupStorage() {
+    if (!storageOverview || selectedCleanupBytes <= 0) return;
+    const effectiveRequest: StorageCleanupRequest = {
+      clear_project_caches:
+        cleanupSelection.clear_project_caches && storageOverview.projects_cache_bytes > 0,
+      clear_orphan_cloud_cache:
+        cleanupSelection.clear_orphan_cloud_cache && storageOverview.cloud_cache_orphan_bytes > 0,
+      clear_orphan_scoring_jobs:
+        cleanupSelection.clear_orphan_scoring_jobs && storageOverview.scoring_jobs_orphan_bytes > 0,
+      clear_toolbox_outputs:
+        cleanupSelection.clear_toolbox_outputs && storageOverview.toolbox_cleanable_bytes > 0,
+    };
+    setLocalBusy("释放空间");
+    try {
+      const res = await invoke<StorageCleanupResponse>("editor_cleanup_storage", {
+        request: effectiveRequest,
+      });
+      onProjectsUpdated(res.projects);
+      setStorageOverview(res.overview);
+      onNotifyOk(`已释放 ${formatBytes(res.freed_bytes)}（清理 ${res.removed_entries} 项）`);
+    } catch (err) {
+      onNotifyError(publicErr(err, "清理本地存储失败"));
+    } finally {
+      setLocalBusy(null);
+    }
+  }
+
+  function openProjectContextMenu(e: ReactMouseEvent, item: ProjectSummary) {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({ kind: "project", item, x: e.clientX, y: e.clientY });
+  }
+
+  function openArchiveContextMenu(e: ReactMouseEvent, item: RecentFileItem) {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({ kind: "archive", item, x: e.clientX, y: e.clientY });
+  }
+
+  const closeContextMenu = useCallback(() => setCtxMenu(null), []);
+
+  const contextMenuItems = useMemo<ContextMenuEntry[]>(() => {
+    if (!ctxMenu) return [];
+    const disabled = Boolean(busyTask || localBusy);
+    if (ctxMenu.kind === "archive") {
+      const v = ctxMenu.item;
+      return [
+        {
+          id: "open-archive",
+          label: "新建工程剪辑",
+          primary: true,
+          disabled,
+          onSelect: () => onOpenArchiveVideo(v.path),
+        },
+        { kind: "separator", id: "sep-a1" },
+        {
+          id: "reveal-archive",
+          label: revealLabel,
+          onSelect: () => void invoke("editor_reveal_path", { path: v.path }),
+        },
+      ];
+    }
+    const item = ctxMenu.item;
+    const cacheBytes = item.cache_bytes || 0;
+    return [
+      {
+        id: "open",
+        label: "打开剪辑",
+        primary: true,
+        disabled,
+        onSelect: () => onOpenProjectPath(item.project_path),
+      },
+      { kind: "separator", id: "sep-1" },
+      {
+        id: "rename",
+        label: "重命名",
+        disabled,
+        onSelect: () => openRenameModal(item),
+      },
+      {
+        id: "duplicate",
+        label: "创建副本",
+        disabled,
+        onSelect: () => void handleDuplicate(item),
+      },
+      {
+        id: "reveal",
+        label: revealLabel,
+        onSelect: () => void invoke("editor_reveal_path", { path: item.project_dir }),
+      },
+      { kind: "separator", id: "sep-2" },
+      {
+        id: "clear-cache",
+        label: "清理工程缓存",
+        hint: cacheBytes > 0 ? formatBytes(cacheBytes) : "无缓存",
+        disabled: disabled || cacheBytes <= 0,
+        onSelect: () => void handleClearProjectCache(item),
+      },
+      {
+        id: "delete",
+        label: "删除本地工程…",
+        danger: true,
+        disabled,
+        onSelect: () => openDeleteConfirm(item),
+      },
+    ];
+  }, [
+    ctxMenu,
+    busyTask,
+    localBusy,
+    revealLabel,
+    onOpenArchiveVideo,
+    onOpenProjectPath,
+    openRenameModal,
+    handleDuplicate,
+    openDeleteConfirm,
+    handleClearProjectCache,
+  ]);
 
   function handleTileClick(tool: RegisteredMiniTool) {
     if (tool.mode === "action_agent") {
@@ -563,6 +821,21 @@ export default function ProjectHub({
             <button
               type="button"
               className="hm-btn hm-btn-sm"
+              onClick={() => {
+                setSection("dubbing");
+                void refreshStorageOverview(false);
+              }}
+              disabled={Boolean(busyTask || localBusy)}
+              title="查看并清理工程缓存、孤儿云端素材与历史配乐缓存"
+            >
+              存储管理
+              {totalReclaimableCacheBytes > 0 && (
+                <span className="hm-storage-pill">{formatBytes(totalReclaimableCacheBytes)}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="hm-btn hm-btn-sm"
               onClick={onOpenProjectPicker}
               disabled={Boolean(busyTask || localBusy)}
               title="从文件系统打开非托管目录中的工程文件（.hmproj.json）"
@@ -602,13 +875,14 @@ export default function ProjectHub({
                 <article
                   key={item.project_path}
                   className={`hm-proj-card ${isEditing ? "is-editing" : ""}`}
+                  onContextMenu={(e) => openProjectContextMenu(e, item)}
                 >
                   <div
                     className="hm-proj-thumb"
                     onClick={() => onOpenProjectPath(item.project_path)}
                   >
                     {thumbUrl ? (
-                      <img src={thumbUrl} alt={item.name} />
+                      <img src={thumbUrl} alt={item.name} draggable={false} />
                     ) : (
                       <div className="hm-proj-thumb-fallback">{item.aspect_ratio}</div>
                     )}
@@ -635,7 +909,13 @@ export default function ProjectHub({
                         {item.clip_count} 片段 · {item.subtitle_count} 字幕
                         {item.dub_count > 0 ? ` · ${item.dub_count} 配音` : ""}
                       </span>
-                      <span>
+                      <span
+                        title={`工程目录 ${formatBytes(item.disk_bytes)}（其中可清理缓存 ${formatBytes(item.cache_bytes || 0)}）${
+                          (item.cloud_cache_bytes || 0) > 0
+                            ? ` · 关联云端缓存 ${formatBytes(item.cloud_cache_bytes || 0)}`
+                            : ""
+                        }`}
+                      >
                         {formatModifiedTime(item.modified_secs, locale)} ·{" "}
                         {formatBytes(item.disk_bytes)}
                       </span>
@@ -673,13 +953,14 @@ export default function ProjectHub({
                 <article
                   key={item.project_path}
                   className={`hm-proj-row ${isEditing ? "is-editing" : ""}`}
+                  onContextMenu={(e) => openProjectContextMenu(e, item)}
                 >
                   <div
                     className="hm-proj-row-thumb"
                     onClick={() => onOpenProjectPath(item.project_path)}
                   >
                     {thumbUrl ? (
-                      <img src={thumbUrl} alt={item.name} />
+                      <img src={thumbUrl} alt={item.name} draggable={false} />
                     ) : (
                       <div className="hm-proj-thumb-fallback">{item.aspect_ratio}</div>
                     )}
@@ -702,7 +983,13 @@ export default function ProjectHub({
                         {item.subtitle_count} 字幕 · {item.bgm_count} 配乐 · {item.width}×
                         {item.height}
                       </span>
-                      <span>
+                      <span
+                        title={`工程目录 ${formatBytes(item.disk_bytes)}（其中可清理缓存 ${formatBytes(item.cache_bytes || 0)}）${
+                          (item.cloud_cache_bytes || 0) > 0
+                            ? ` · 关联云端缓存 ${formatBytes(item.cloud_cache_bytes || 0)}`
+                            : ""
+                        }`}
+                      >
                         {formatModifiedTime(item.modified_secs, locale)} ·{" "}
                         {formatBytes(item.disk_bytes)}
                       </span>
@@ -724,7 +1011,7 @@ export default function ProjectHub({
       <aside className="hm-hub-rail" aria-label="主导航">
         <div className="hm-hub-rail-top">
           <div className="hm-hub-brand">
-            <img src={logo} alt="" className="hm-hub-brand-logo" />
+            <img src={logo} alt="" className="hm-hub-brand-logo" draggable={false} />
             <div className="hm-hub-brand-text">
               <strong>慧梦剪辑</strong>
               <button
@@ -790,6 +1077,7 @@ export default function ProjectHub({
                   src={studioPromoPreview}
                   alt="慧梦 AI 短剧网页创作工作台预览"
                   className="hm-hub-promo-img"
+                  draggable={false}
                 />
                 <div className="hm-hub-promo-img-shine" aria-hidden="true" />
                 <span className="hm-hub-promo-pill">慧梦网页版</span>
@@ -995,7 +1283,11 @@ export default function ProjectHub({
             ) : (
               <div className="hm-archive-grid">
                 {recentVideos.map((v) => (
-                  <article key={v.path} className="hm-archive-card">
+                  <article
+                  key={v.path}
+                  className="hm-archive-card"
+                  onContextMenu={(e) => openArchiveContextMenu(e, v)}
+                >
                     <strong className="hm-ellipsis" title={v.path}>
                       {v.name}
                     </strong>
@@ -1088,6 +1380,161 @@ export default function ProjectHub({
                 </button>
               </div>
             </div>
+
+            <div className="hm-tool-card hm-storage-card">
+              <div className="hm-storage-head">
+                <h3>本地存储与缓存管理</h3>
+                <div className="hm-action-pair">
+                  {storageOverview && (
+                    <button
+                      type="button"
+                      className="hm-btn hm-btn-sm"
+                      onClick={() =>
+                        void invoke("editor_reveal_path", { path: storageOverview.data_root })
+                      }
+                    >
+                      打开目录
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="hm-btn hm-btn-sm"
+                    disabled={storageLoading || Boolean(localBusy)}
+                    onClick={() => void refreshStorageOverview(false)}
+                  >
+                    {storageLoading ? "扫描中…" : "刷新统计"}
+                  </button>
+                </div>
+              </div>
+
+              {storageError && <p className="hm-storage-note" style={{ color: "#fda4af" }}>{storageError}</p>}
+
+              {storageOverview ? (
+                <>
+                  <div className="hm-storage-summary">
+                    数据目录总占用：{formatBytes(storageOverview.total_bytes)}（工程 {storageOverview.projects_count} 个，占 {formatBytes(storageOverview.projects_total_bytes)}；云端素材缓存 {formatBytes(storageOverview.cloud_cache_total_bytes)}）
+                  </div>
+
+                  <div className="hm-storage-list">
+                    <label className={`hm-storage-row ${storageOverview.projects_cache_bytes === 0 ? "is-empty" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={
+                          cleanupSelection.clear_project_caches &&
+                          storageOverview.projects_cache_bytes > 0
+                        }
+                        disabled={storageOverview.projects_cache_bytes === 0 || Boolean(localBusy)}
+                        onChange={(e) =>
+                          setCleanupSelection((prev) => ({
+                            ...prev,
+                            clear_project_caches: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span className="hm-storage-row-info">
+                        <strong>各工程渲染与预览缓存</strong>
+                        <span>保留工程配置、封面、配音与分离原声，可随时重建</span>
+                      </span>
+                      <span className="hm-storage-size">{formatBytes(storageOverview.projects_cache_bytes)}</span>
+                    </label>
+
+                    <label className={`hm-storage-row ${storageOverview.cloud_cache_orphan_bytes === 0 ? "is-empty" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={
+                          cleanupSelection.clear_orphan_cloud_cache &&
+                          storageOverview.cloud_cache_orphan_bytes > 0
+                        }
+                        disabled={storageOverview.cloud_cache_orphan_bytes === 0 || Boolean(localBusy)}
+                        onChange={(e) =>
+                          setCleanupSelection((prev) => ({
+                            ...prev,
+                            clear_orphan_cloud_cache: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span className="hm-storage-row-info">
+                        <strong>无工程引用的孤儿云端素材</strong>
+                        <span>{storageOverview.cloud_cache_orphan_files} 个文件，后续可从云端重新拉取</span>
+                      </span>
+                      <span className="hm-storage-size">{formatBytes(storageOverview.cloud_cache_orphan_bytes)}</span>
+                    </label>
+
+                    <label className={`hm-storage-row ${storageOverview.scoring_jobs_orphan_bytes === 0 ? "is-empty" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={
+                          cleanupSelection.clear_orphan_scoring_jobs &&
+                          storageOverview.scoring_jobs_orphan_bytes > 0
+                        }
+                        disabled={storageOverview.scoring_jobs_orphan_bytes === 0 || Boolean(localBusy)}
+                        onChange={(e) =>
+                          setCleanupSelection((prev) => ({
+                            ...prev,
+                            clear_orphan_scoring_jobs: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span className="hm-storage-row-info">
+                        <strong>无工程引用的历史配乐与分离缓存</strong>
+                        <span>{storageOverview.scoring_jobs_orphan_files} 个文件，已自动保留 motif_bank 与工程引用音频</span>
+                      </span>
+                      <span className="hm-storage-size">{formatBytes(storageOverview.scoring_jobs_orphan_bytes)}</span>
+                    </label>
+
+                    <label className={`hm-storage-row ${storageOverview.toolbox_cleanable_bytes === 0 ? "is-empty" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={
+                          cleanupSelection.clear_toolbox_outputs &&
+                          storageOverview.toolbox_cleanable_bytes > 0
+                        }
+                        disabled={storageOverview.toolbox_cleanable_bytes === 0 || Boolean(localBusy)}
+                        onChange={(e) =>
+                          setCleanupSelection((prev) => ({
+                            ...prev,
+                            clear_toolbox_outputs: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span className="hm-storage-row-info">
+                        <strong>小工具箱历史输出</strong>
+                        <span>仅清理未被任何工程引用的 ~/.huimeng/editor/toolbox 产物</span>
+                      </span>
+                      <span className="hm-storage-size">{formatBytes(storageOverview.toolbox_cleanable_bytes)}</span>
+                    </label>
+                  </div>
+
+                  {storageOverview.unreadable_projects > 0 && (
+                    <p className="hm-storage-note" style={{ color: "#fcd34d" }}>
+                      检测到 {storageOverview.unreadable_projects} 个无法读取的工程文件，为防止误删，已暂缓清理孤儿云端素材、配乐缓存与小工具输出。
+                    </p>
+                  )}
+                  {storageOverview.samples_total_bytes > 0 && (
+                    <p className="hm-storage-note">
+                      示例素材目录（samples）当前占用 {formatBytes(storageOverview.samples_total_bytes)}，不会自动删除。
+                    </p>
+                  )}
+
+                  <div className="hm-action-pair">
+                    <button
+                      type="button"
+                      className="hm-btn hm-btn-primary hm-btn-sm"
+                      disabled={selectedCleanupBytes <= 0 || Boolean(localBusy) || storageLoading}
+                      onClick={() => void handleCleanupStorage()}
+                    >
+                      {selectedCleanupBytes > 0
+                        ? `一键释放选中空间（${formatBytes(selectedCleanupBytes)}）`
+                        : "当前无可清理空间"}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p className="hm-storage-note">
+                  {storageLoading ? "正在统计本地缓存占用…" : "点击「刷新统计」查看各目录空间占用。"}
+                </p>
+              )}
+            </div>
           </section>
         )}
       </main>
@@ -1134,22 +1581,109 @@ export default function ProjectHub({
             <h1 id="delete-dlg-title">删除本地工程</h1>
             <button
               type="button"
-              className="hm-btn hm-btn-sm"
+              className="hm-btn hm-btn-sm hm-dialog-close-x"
+              aria-label="关闭"
               onClick={() => deleteDialogRef.current?.close()}
             >
-              取消
+              ×
             </button>
           </div>
           <p className="hm-dialog-desc">
-            确定删除工程「<strong>{deleteTarget?.name}</strong>」吗？
-            <br />
-            系统仅删除托管工程目录及缓存（<code>{deleteTarget?.project_dir}</code>
-            ），<strong>绝不会删除原始视频素材文件</strong>。
+            确定删除工程「<strong>{deletePlan?.project_name || deleteTarget?.name}</strong>」吗？
           </p>
+
+          <div className="hm-delete-breakdown">
+            <div className="hm-delete-row">
+              <span>工程配置及目录内缓存</span>
+              <strong>
+                {deletePlan
+                  ? formatBytes(deletePlan.project_dir_bytes)
+                  : deleteTarget
+                    ? formatBytes(deleteTarget.disk_bytes)
+                    : "计算中…"}
+              </strong>
+            </div>
+            <div className="hm-delete-path">
+              {deletePlan?.project_dir || deleteTarget?.project_dir}
+            </div>
+
+            {deletePlanLoading && (
+              <p className="hm-delete-note">正在扫描关联云端缓存与导出文件…</p>
+            )}
+
+            {deletePlan && deletePlan.exclusive_cloud_cache_bytes > 0 && deletePlan.unreadable_sibling_projects === 0 && (
+              <label className="hm-delete-check">
+                <input
+                  type="checkbox"
+                  checked={deleteCloudCache}
+                  onChange={(e) => setDeleteCloudCache(e.target.checked)}
+                />
+                <span>
+                  同时清理仅本工程使用的云端缓存素材（
+                  {deletePlan.exclusive_cloud_cache_file_count} 个文件，释放{" "}
+                  <strong>{formatBytes(deletePlan.exclusive_cloud_cache_bytes)}</strong>
+                  ，后续可从云端重新拉取）
+                </span>
+              </label>
+            )}
+
+            {deletePlan && deletePlan.shared_cloud_cache_file_count > 0 && (
+              <p className="hm-delete-note">
+                另有 {deletePlan.shared_cloud_cache_file_count} 个云端缓存文件被其他本地工程共享或无法安全确认引用，将自动保留。
+              </p>
+            )}
+
+            {deletePlan && deletePlan.unreadable_sibling_projects > 0 && (
+              <p className="hm-delete-note" style={{ color: "#fcd34d" }}>
+                检测到 {deletePlan.unreadable_sibling_projects} 个无法读取的工程文件，已暂停自动清理云端缓存以防误删。
+              </p>
+            )}
+
+            {deletePlan && deletePlan.in_dir_exports.length > 0 && (
+              <div className="hm-delete-warning">
+                <div className="hm-delete-warning-head">
+                  <strong>检测到工程目录内存在导出文件，删除后将一并移除！</strong>
+                  <button
+                    type="button"
+                    className="hm-btn hm-btn-sm"
+                    onClick={() =>
+                      void invoke("editor_reveal_path", { path: deletePlan.project_dir })
+                    }
+                  >
+                    打开目录
+                  </button>
+                </div>
+                <ul className="hm-delete-warning-list">
+                  {deletePlan.in_dir_exports.slice(0, 6).map((f) => (
+                    <li key={f.path}>
+                      {f.name}（{formatBytes(f.size_bytes)}）
+                    </li>
+                  ))}
+                  {deletePlan.in_dir_exports.length > 6 && (
+                    <li>其余 {deletePlan.in_dir_exports.length - 6} 项…</li>
+                  )}
+                </ul>
+              </div>
+            )}
+
+            {deleteError && (
+              <div className="hm-delete-warning" role="alert">
+                <strong>{deleteError}</strong>
+              </div>
+            )}
+
+            <p className="hm-delete-note">
+              {deletePlan?.has_local_external_media !== false
+                ? "绝不会删除你本地硬盘中的原始视频素材文件。"
+                : "本工程素材均来自云端缓存或托管目录，后续可从云端重新拉取。"}
+            </p>
+          </div>
+
           <div className="hm-action-pair">
             <button
               type="button"
               className="hm-btn hm-flex-1"
+              autoFocus
               onClick={() => deleteDialogRef.current?.close()}
             >
               取消
@@ -1157,14 +1691,25 @@ export default function ProjectHub({
             <button
               type="button"
               className="hm-btn hm-btn-danger hm-flex-1"
-              disabled={Boolean(localBusy)}
+              disabled={Boolean(localBusy) || deletePlanLoading || Boolean(deleteError && !deletePlan)}
               onClick={() => void confirmDelete()}
             >
-              确认仅删除工程
+              {deletePlan && !deletePlanLoading
+                ? `删除工程并释放 ${formatBytes(computeDeleteFreedBytes(deletePlan, deleteCloudCache))}`
+                : "确认删除工程"}
             </button>
           </div>
         </div>
       </dialog>
+
+      <ContextMenu
+        open={Boolean(ctxMenu)}
+        x={ctxMenu?.x ?? 0}
+        y={ctxMenu?.y ?? 0}
+        ariaLabel={ctxMenu?.kind === "archive" ? "归档视频操作菜单" : "本地工程操作菜单"}
+        items={contextMenuItems}
+        onClose={closeContextMenu}
+      />
 
       {/* STANDALONE MINI-TOOL RUNNER DIALOG */}
       <dialog ref={toolDialogRef} className="hm-tool-dialog" aria-labelledby="tool-dlg-title">

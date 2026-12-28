@@ -329,12 +329,73 @@ fn strip_speaker_prefix(raw: &str, strip_role_tags: bool) -> (&str, Option<Strin
     (rest, Some(prefix.to_string()))
 }
 
+fn strip_trailing_subtitle_period(text: &str) -> String {
+    let mut s = text.trim_end().to_string();
+    if s.ends_with("。”") {
+        s.truncate(s.len() - "。”".len());
+        s.push('”');
+    } else if s.ends_with("。」") {
+        s.truncate(s.len() - "。」".len());
+        s.push('」');
+    } else if s.ends_with('。') && !s.ends_with("。。") {
+        s.pop();
+    }
+    s
+}
+
+fn detect_tail_black_start_ms(
+    tools: &FfmpegTools,
+    path: &Path,
+    src_in: u64,
+    src_used: u64,
+) -> Option<u64> {
+    if src_used < 600 || !path.is_file() {
+        return None;
+    }
+    let tail_window_ms = src_used.min(2_500);
+    let seek_ms = src_in.saturating_add(src_used.saturating_sub(tail_window_ms));
+    let mut cmd = super::ffmpeg::make_command(&tools.ffmpeg_bin);
+    cmd.args([
+        "-hide_banner",
+        "-nostats",
+        "-ss",
+        &format!("{:.3}", seek_ms as f64 / 1000.0),
+        "-t",
+        &format!("{:.3}", tail_window_ms as f64 / 1000.0),
+        "-i",
+    ])
+    .arg(dunce::simplified(path))
+    .args(["-vf", "blackdetect=d=0.2:pix_th=0.08", "-an", "-f", "null", "-"]);
+    let out = cmd.output().ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let tail_s = tail_window_ms as f64 / 1000.0;
+    let mut last_black: Option<u64> = None;
+    for line in stderr.lines() {
+        let Some(rest) = line.split("black_start:").nth(1) else {
+            continue;
+        };
+        let start_s = rest.split_whitespace().next()?.parse::<f64>().ok()?;
+        let end_s = line
+            .split("black_end:")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<f64>().ok())?;
+        if end_s >= tail_s - 0.12 {
+            let rel_ms = src_used
+                .saturating_sub(tail_window_ms)
+                .saturating_add((start_s.max(0.0) * 1000.0).round() as u64);
+            last_black = Some(rel_ms);
+        }
+    }
+    last_black
+}
+
 /// 清洗台词文本，返回 `(正文, role, speaker)`。
 pub fn clean_dialogue_text(raw: &str) -> (String, &'static str, Option<String>) {
     let role = infer_role(None, raw);
     let (without_speaker, speaker) = strip_speaker_prefix(raw, false);
     let (stripped, removed) = strip_stage_brackets(without_speaker);
-    let text = collapse_spaces_and_punct(&stripped, removed);
+    let text = strip_trailing_subtitle_period(&collapse_spaces_and_punct(&stripped, removed));
     (text, role, speaker)
 }
 
@@ -462,7 +523,7 @@ pub fn parse_prompt_dialogue_cues(prompt: &str, clip_duration_ms: u64) -> Vec<Lo
             let role = infer_role(if hint == "dialogue" { None } else { Some(hint) }, payload);
             let (without_speaker, speaker) = strip_speaker_prefix(payload, true);
             let (stripped, removed) = strip_stage_brackets(without_speaker);
-            let text = collapse_spaces_and_punct(&stripped, removed);
+            let text = strip_trailing_subtitle_period(&collapse_spaces_and_punct(&stripped, removed));
             if !text.is_empty() {
                 cur_lines.push((text, role.to_string(), speaker));
             }
@@ -591,8 +652,8 @@ pub fn align_local_cues_with_vad(
         let p_dur = (p_end - p_start).max(1);
         let p_mid = (p_start as f64 + p_end as f64) / 2.0;
         let vis = visible_char_count(&cue.text).max(1);
-        let win_pad = 1_500u64.max(p_dur / 2);
-        let clamp_pad = 1_800u64.max(p_dur);
+        let win_pad = 650u64.max(p_dur / 4).min(900);
+        let clamp_pad = 800u64.max(p_dur / 3).min(1_000);
         let max_cue_dur = ((vis as u64) * 450 + 1_200).max(p_dur + 800).max(2_200).min(dur);
         specs.push(Spec {
             p_start,
@@ -634,6 +695,10 @@ pub fn align_local_cues_with_vad(
                 continue;
             }
             let overlaps = vs < sp.p_end && ve > sp.p_start;
+            let edge_gap = vs.saturating_sub(sp.p_end).max(sp.p_start.saturating_sub(ve));
+            if !overlaps && edge_gap > 500 {
+                continue;
+            }
             let v_mid = (vs as f64 + ve as f64) / 2.0;
             let score = (if overlaps { 0 } else { 1 }, (v_mid - sp.p_mid).abs(), j);
             if best.is_none() || score < best.unwrap() {
@@ -1008,6 +1073,23 @@ pub fn project_draft_cues_to_project(
             }
         }
 
+        if let (Some(ff), Some(asset)) = (tools, project.find_media(&clip.media_id)) {
+            if let Some(black_start) =
+                detect_tail_black_start_ms(ff, Path::new(&asset.path), src_in, src_used)
+            {
+                let clamp_end = black_start.saturating_sub(40);
+                for cue in &mut local {
+                    if cue.end_ms > clamp_end {
+                        cue.end_ms = clamp_end;
+                    }
+                }
+                local.retain(|cue| cue.end_ms.saturating_sub(cue.start_ms) >= 50);
+            }
+        }
+        if local.is_empty() {
+            continue;
+        }
+
         let speed = clip.speed.max(0.25);
         let clip_end = clips
             .get(idx + 1)
@@ -1033,6 +1115,7 @@ pub fn project_draft_cues_to_project(
                 end_ms: e_ms,
                 text: cue.text,
                 role: cue.role,
+                speaker: cue.speaker,
                 typo_hint,
             });
         }
@@ -1040,14 +1123,22 @@ pub fn project_draft_cues_to_project(
 
     out.sort_by_key(|c| (c.start_ms, c.end_ms));
     let mut dedup: Vec<SubtitleCue> = Vec::with_capacity(out.len());
-    for cue in out {
+    for mut cue in out {
         if let Some(prev) = dedup.last_mut() {
             if cue.start_ms < prev.end_ms {
                 let trim_end = prev.end_ms.min(cue.start_ms);
                 if trim_end.saturating_sub(prev.start_ms) >= 50 {
                     prev.end_ms = trim_end;
                 } else {
-                    dedup.pop();
+                    let mid = prev.start_ms.saturating_add(cue.end_ms) / 2;
+                    if mid.saturating_sub(prev.start_ms) >= 50
+                        && cue.end_ms.saturating_sub(mid) >= 50
+                    {
+                        prev.end_ms = mid;
+                        cue.start_ms = mid;
+                    } else if cue.end_ms > prev.end_ms {
+                        cue.start_ms = prev.end_ms;
+                    }
                 }
             }
         }
@@ -1237,9 +1328,9 @@ mod tests {
         assert_eq!(cues[0].speaker.as_deref(), Some("官差"));
         assert_eq!(cues[0].role, "dialogue");
         assert_eq!(cues[1].role, "monologue");
-        assert_eq!(cues[1].text, "先稳住他们再说。");
+        assert_eq!(cues[1].text, "先稳住他们再说");
         assert_eq!(cues[2].role, "narration");
-        assert_eq!(cues[2].text, "北境寒冬将至。");
+        assert_eq!(cues[2].text, "北境寒冬将至");
     }
 
     #[test]
@@ -1266,10 +1357,10 @@ mod tests {
         assert_eq!(cues[1].text, "敌袭——！三十骑斥候来了！");
         assert_eq!(cues[1].speaker.as_deref(), Some("韩老六"));
         assert_eq!(cues[1].role, "dialogue");
-        assert_eq!(cues[2].text, "先稳住军心。");
+        assert_eq!(cues[2].text, "先稳住军心");
         assert_eq!(cues[2].speaker.as_deref(), Some("陆衡"));
         assert_eq!(cues[2].role, "monologue");
-        assert_eq!(cues[3].text, "击杀敌首，获得战利品。");
+        assert_eq!(cues[3].text, "击杀敌首，获得战利品");
         assert_eq!(cues[3].role, "narration");
     }
 
@@ -1321,6 +1412,7 @@ mod tests {
             scene_position: 0,
             position: 0,
             sha256: None,
+            ..Default::default()
         });
         let raw = r#"{"items":[{"draft_id":"draft-1","duration_ms":10000,"cues":[{"start_ms":1000,"end_ms":4000,"text":"陆衡快回断混墩","role":"dialogue","source":"planned"}]}]}"#;
         let bundle = parse_drafts_or_subtitle_cues_json(raw).unwrap();

@@ -785,6 +785,7 @@ mod tests {
                 end_ms: 2_000,
                 text: "第一句".into(),
                 role: "dialogue".into(),
+                speaker: None,
                 typo_hint: None,
             },
             SubtitleCue {
@@ -793,6 +794,7 @@ mod tests {
                 end_ms: 8_000,
                 text: "第二句".into(),
                 role: "dialogue".into(),
+                speaker: None,
                 typo_hint: None,
             },
         ];

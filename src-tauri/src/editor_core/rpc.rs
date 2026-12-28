@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::draft::{
-    apply_direct_op, apply_draft, build_auto_clean_draft, discard_draft,
+    apply_direct_op, build_auto_clean_draft, discard_draft,
     propose_draft_with_notes, redo_last, undo_last,
 };
 use super::dubbing::{build_dub_status_report, probe_audio_file};
@@ -20,7 +20,7 @@ use super::model::{
     ProjectFile, ReviewNote, MAX_REVIEW_NOTES, MAX_TRACK_CLIPS,
 };
 use super::render::render_project_mp4;
-use super::{automix, projects, rhythm, scoring, stems, toolbox};
+use super::{automix, projects, rhythm, scoring, stems, storage, toolbox};
 
 fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, EditorError> {
     params[key]
@@ -95,7 +95,10 @@ pub fn dispatch_smart(
                     | "project.rename"
                     | "project.duplicate"
                     | "project.delete"
+                    | "project.clear_cache"
                     | "project.close"
+                    | "storage.overview"
+                    | "storage.cleanup"
                     | "tool.list"
                     | "tool.run"
                     | "score.status"
@@ -185,7 +188,28 @@ pub fn execute_headless(
         }
         "project.delete" => {
             let proj_raw = req_str(params, "project_path")?;
-            return projects::delete_project(&PathBuf::from(proj_raw));
+            let purge_cloud = params["delete_cloud_cache"].as_bool().unwrap_or(false);
+            let out = storage::delete_project_with_options(&PathBuf::from(proj_raw), purge_cloud)?;
+            return serde_json::to_value(out)
+                .map_err(|e| EditorError::io_error(format!("序列化删除结果失败: {e}")));
+        }
+        "project.clear_cache" => {
+            let proj_raw = req_str(params, "project_path")?;
+            let out = storage::clear_project_cache(&PathBuf::from(proj_raw))?;
+            return serde_json::to_value(out)
+                .map_err(|e| EditorError::io_error(format!("序列化清理缓存结果失败: {e}")));
+        }
+        "storage.overview" => {
+            let overview = storage::inspect_storage_overview()?;
+            return serde_json::to_value(overview)
+                .map_err(|e| EditorError::io_error(format!("序列化存储概览失败: {e}")));
+        }
+        "storage.cleanup" => {
+            let req: storage::StorageCleanupRequest = serde_json::from_value(params.clone())
+                .map_err(|e| EditorError::invalid_input(format!("清理参数无效: {e}")))?;
+            let out = storage::cleanup_storage(&req)?;
+            return serde_json::to_value(out)
+                .map_err(|e| EditorError::io_error(format!("序列化存储清理结果失败: {e}")));
         }
         "project.close" => {
             return Ok(json!({ "closed": true }));
@@ -250,17 +274,21 @@ pub fn execute_headless(
 pub fn should_skip_save(method: &str, params: &Value) -> bool {
     let is_dry_run = params["dry_run"].as_bool() == Some(true);
     let persist = params["persist"].as_bool() == Some(true);
+    let persist_audit = params["persist_audit"].as_bool() == Some(true)
+        || (method == "music.audit"
+            && opt_str(params, "video_path").is_some_and(|s| !s.trim().is_empty()));
     matches!(
         method,
         "project.inspect"
             | "project.summary"
             | "review.list"
+            | "overlay.list"
             | "score.cue_sheet"
             | "score.bank"
             | "music.plan"
-            | "music.audit"
             | "score.separate_local_status"
-    ) || (method == "score.auto_plan" && !persist)
+    ) || (method == "music.audit" && !persist_audit)
+        || (method == "score.auto_plan" && !persist)
         || (is_dry_run && matches!(method, "score.submit" | "score.batch" | "score.separate"))
 }
 
@@ -318,6 +346,11 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
         .iter()
         .filter(|o| o.slot_type == "character_intro")
         .count();
+    let plot_cards = project
+        .overlays
+        .iter()
+        .filter(|o| o.slot_type != "character_intro")
+        .count();
     let has_script_context = super::script_context::current(project).is_some();
     let cast_count = super::script_context::current(project)
         .map(|ctx| ctx.characters.len())
@@ -359,6 +392,7 @@ pub fn build_project_summary(project: &ProjectFile, project_path: &Path, engine:
             "bgm_clips": bgm_clips,
             "subtitles": project.subtitles.len(),
             "intro_cards": intro_cards,
+            "plot_cards": plot_cards,
             "cast_count": cast_count,
             "score_cues": score_cues,
             "open_notes": open_notes,
@@ -425,7 +459,18 @@ pub fn execute_on_loaded_project(
     project: &mut ProjectFile,
     project_path: &Path,
 ) -> Result<Value, EditorError> {
-    if matches!(method, "clip.trim" | "audio.trim" | "music.arrange" | "script.apply" | "clip.tag_scenes") {
+    if matches!(
+        method,
+        "clip.trim"
+            | "audio.trim"
+            | "music.arrange"
+            | "script.apply"
+            | "clip.tag_scenes"
+            | "overlay.add"
+            | "overlay.update"
+            | "overlay.delete"
+            | "overlay.remove"
+    ) {
         if let Some(rev) = params["expected_revision"].as_u64() {
             if rev != project.revision {
                 return Err(EditorError::revision_conflict(rev, project.revision));
@@ -756,7 +801,9 @@ pub fn execute_on_loaded_project(
         "draft.apply" => {
             let draft_id = req_str(params, "draft_id")?;
             let expected_revision = params["expected_revision"].as_u64();
-            let applied = apply_draft(project, draft_id, expected_revision)?;
+            let allow_rebase = params["rebase"].as_bool().unwrap_or(false);
+            let applied =
+                super::draft::apply_draft_with_options(project, draft_id, expected_revision, allow_rebase)?;
             Ok(json!({
                 "new_revision": project.revision,
                 "applied_draft": applied,
@@ -1143,6 +1190,7 @@ pub fn execute_on_loaded_project(
                                     scene_position: sp,
                                     position: pos,
                                     sha256: item["sha256"].as_str().map(ToString::to_string),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -1611,6 +1659,222 @@ pub fn execute_on_loaded_project(
                 "markers": project.markers
             }))
         }
+        "overlay.list" => {
+            let slot_filter = opt_str(params, "slot_type");
+            let items: Vec<&super::model::OverlayItem> = project
+                .overlays
+                .iter()
+                .filter(|o| slot_filter.is_none_or(|st| o.slot_type == st))
+                .collect();
+            Ok(json!({
+                "revision": project.revision,
+                "pack_code": project.packaging.pack_code,
+                "count": items.len(),
+                "overlays": items
+            }))
+        }
+        "overlay.add" => {
+            if is_overlay_track_locked(project) {
+                return Err(EditorError::locked_target("包装轨已锁定，请先解锁"));
+            }
+            let slot_type = opt_str(params, "slot_type").unwrap_or("plot_caption");
+            validate_overlay_slot_type(slot_type)?;
+            let text = req_str(params, "text")?;
+            let start_ms = params["start_ms"]
+                .as_u64()
+                .ok_or_else(|| EditorError::invalid_input("缺少必填整数参数: start_ms"))?;
+            let end_ms = params["end_ms"]
+                .as_u64()
+                .or_else(|| {
+                    params["duration_ms"]
+                        .as_u64()
+                        .map(|d| start_ms.saturating_add(d))
+                })
+                .ok_or_else(|| EditorError::invalid_input("请提供 end_ms 或 duration_ms"))?;
+            if end_ms <= start_ms {
+                return Err(EditorError::invalid_input("end_ms 必须大于 start_ms"));
+            }
+            let pack_code = opt_str(params, "pack_code")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| resolve_default_pack_code(project));
+            let anchor = match opt_str(params, "anchor") {
+                Some(raw) => parse_nine_grid_anchor(raw)?,
+                None => resolve_default_overlay_anchor(&pack_code, slot_type),
+            };
+            let mut design = super::styles::Design::default();
+            design.pack_code = Some(pack_code.clone());
+            design.animation = Some(opt_str(params, "animation").unwrap_or("auto").to_string());
+            if let Some(fields_obj) = params["fields"].as_object() {
+                for (k, v) in fields_obj {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        design.fields.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            if let Some(orient) = opt_str(params, "orientation") {
+                design.theme_overrides.orientation = Some(orient.to_string());
+            }
+            if let Some(scale) = params["scale"].as_f64() {
+                if !scale.is_finite() || !(0.5..=2.0).contains(&scale) {
+                    return Err(EditorError::invalid_input("scale 必须在 0.5 到 2.0 之间"));
+                }
+                design.theme_overrides.scale = Some(scale as f32);
+            }
+            let overlay_id = opt_str(params, "overlay_id").map(ToString::to_string);
+            let before_ids: std::collections::HashSet<String> = project
+                .overlays
+                .iter()
+                .map(|o| o.overlay_id.clone())
+                .collect();
+            apply_direct_op(
+                project,
+                format!("添加包装「{}」", text.chars().take(24).collect::<String>()),
+                EditOp::AddOverlay {
+                    overlay_id: overlay_id.clone(),
+                    slot_type: Some(slot_type.to_string()),
+                    text: text.to_string(),
+                    start_ms,
+                    end_ms,
+                    anchor,
+                    design: Some(design),
+                    style_preset: Some(pack_code),
+                    fg_color: None,
+                    bg_color: None,
+                },
+            )?;
+            let added = overlay_id
+                .as_deref()
+                .and_then(|id| project.overlays.iter().find(|o| o.overlay_id == id))
+                .or_else(|| project.overlays.iter().find(|o| !before_ids.contains(&o.overlay_id)))
+                .cloned();
+            Ok(json!({
+                "revision": project.revision,
+                "overlay": added,
+                "count": project.overlays.len()
+            }))
+        }
+        "overlay.update" => {
+            if is_overlay_track_locked(project) {
+                return Err(EditorError::locked_target("包装轨已锁定，请先解锁"));
+            }
+            let overlay_id = req_str(params, "overlay_id")?;
+            let existing = project
+                .overlays
+                .iter()
+                .find(|o| o.overlay_id == overlay_id)
+                .cloned()
+                .ok_or_else(|| EditorError::not_found(format!("未找到花字包装: {overlay_id}")))?;
+            let slot_type = match opt_str(params, "slot_type") {
+                Some(st) => {
+                    validate_overlay_slot_type(st)?;
+                    st.to_string()
+                }
+                None => existing.slot_type.clone(),
+            };
+            let text = opt_str(params, "text")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| existing.text.clone());
+            let start_param = params["start_ms"].as_u64();
+            let start_ms = start_param.unwrap_or(existing.start_ms);
+            let end_ms = if let Some(e) = params["end_ms"].as_u64() {
+                e
+            } else if let Some(d) = params["duration_ms"].as_u64() {
+                start_ms.saturating_add(d)
+            } else if start_param.is_some() {
+                start_ms.saturating_add(existing.end_ms.saturating_sub(existing.start_ms))
+            } else {
+                existing.end_ms
+            };
+            if end_ms <= start_ms {
+                return Err(EditorError::invalid_input("end_ms 必须大于 start_ms"));
+            }
+            let anchor = match opt_str(params, "anchor") {
+                Some(raw) => parse_nine_grid_anchor(raw)?,
+                None => existing.anchor,
+            };
+            let mut design = existing.design.clone().unwrap_or_default();
+            if let Some(code) = opt_str(params, "pack_code") {
+                design.pack_code = Some(code.to_string());
+            } else if design.pack_code.is_none() && !existing.style_preset.is_empty() {
+                design.pack_code = Some(existing.style_preset.clone());
+            }
+            if let Some(anim) = opt_str(params, "animation") {
+                design.animation = Some(anim.to_string());
+            }
+            if let Some(fields_obj) = params["fields"].as_object() {
+                for (k, v) in fields_obj {
+                    match v.as_str() {
+                        Some(s) if s.trim().is_empty() => {
+                            design.fields.remove(k);
+                        }
+                        Some(s) => {
+                            design.fields.insert(k.clone(), s.trim().to_string());
+                        }
+                        None if v.is_null() => {
+                            design.fields.remove(k);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(orient) = opt_str(params, "orientation") {
+                design.theme_overrides.orientation = Some(orient.to_string());
+            }
+            if let Some(scale) = params["scale"].as_f64() {
+                if !scale.is_finite() || !(0.5..=2.0).contains(&scale) {
+                    return Err(EditorError::invalid_input("scale 必须在 0.5 到 2.0 之间"));
+                }
+                design.theme_overrides.scale = Some(scale as f32);
+            }
+            let preset = design
+                .pack_code
+                .clone()
+                .unwrap_or_else(|| existing.style_preset.clone());
+            apply_direct_op(
+                project,
+                format!("更新包装「{}」", text.chars().take(24).collect::<String>()),
+                EditOp::AddOverlay {
+                    overlay_id: Some(overlay_id.to_string()),
+                    slot_type: Some(slot_type),
+                    text,
+                    start_ms,
+                    end_ms,
+                    anchor,
+                    design: Some(design),
+                    style_preset: Some(preset),
+                    fg_color: None,
+                    bg_color: None,
+                },
+            )?;
+            let updated = project
+                .overlays
+                .iter()
+                .find(|o| o.overlay_id == overlay_id)
+                .cloned();
+            Ok(json!({
+                "revision": project.revision,
+                "overlay": updated,
+                "count": project.overlays.len()
+            }))
+        }
+        "overlay.delete" | "overlay.remove" => {
+            if is_overlay_track_locked(project) {
+                return Err(EditorError::locked_target("包装轨已锁定，请先解锁"));
+            }
+            let overlay_id = req_str(params, "overlay_id")?;
+            apply_direct_op(
+                project,
+                format!("删除包装 {overlay_id}"),
+                EditOp::RemoveOverlay {
+                    overlay_id: overlay_id.to_string(),
+                },
+            )?;
+            Ok(json!({
+                "revision": project.revision,
+                "removed_overlay_id": overlay_id,
+                "count": project.overlays.len()
+            }))
+        }
         "audio.automix" => {
             let tools = resolve_ffmpeg_tools()?;
             automix::run_project_automix(&tools, project, params)
@@ -1779,12 +2043,29 @@ pub fn execute_on_loaded_project(
             let tools = resolve_ffmpeg_tools().ok();
             let video = opt_str(params, "video_path").map(PathBuf::from);
             let density = opt_str(params, "music_density").or_else(|| opt_str(params, "density"));
-            Ok(super::music_audit::audit_project(
+            let audit = super::music_audit::audit_project(
                 project,
                 tools.as_ref(),
                 video.as_deref(),
                 density,
-            ))
+            );
+            let persist_audit = params["persist_audit"].as_bool() == Some(true)
+                || video.is_some();
+            if persist_audit {
+                if let Some(ref mut last) = project.last_render {
+                    let target_matches = match video.as_deref() {
+                        Some(vp) => {
+                            super::render::canonical_path_key(vp)
+                                == super::render::canonical_path_key(Path::new(&last.output_path))
+                        }
+                        None => true,
+                    };
+                    if target_matches {
+                        last.music_audit = Some(audit.clone());
+                    }
+                }
+            }
+            Ok(audit)
         }
         "score.cue_sheet" => scoring::build_project_cue_sheet(project, params),
         "score.auto_plan" => {
@@ -1889,6 +2170,68 @@ pub fn execute_on_loaded_project(
     }
 }
 
+fn is_overlay_track_locked(project: &ProjectFile) -> bool {
+    project
+        .tracks
+        .iter()
+        .any(|t| t.locked && (t.track_id == "t1" || t.kind == "overlay"))
+}
+
+fn validate_overlay_slot_type(slot_type: &str) -> Result<(), EditorError> {
+    if matches!(
+        slot_type,
+        "character_intro" | "plot_caption" | "chapter_card" | "callout_badge"
+    ) {
+        Ok(())
+    } else {
+        Err(EditorError::invalid_input(format!(
+            "不支持的包装槽位类型: {slot_type}（仅支持 character_intro、plot_caption、chapter_card、callout_badge）"
+        )))
+    }
+}
+
+fn parse_nine_grid_anchor(raw: &str) -> Result<super::model::NineGridAnchor, EditorError> {
+    use super::model::NineGridAnchor::*;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "upper_left" | "top_left" => Ok(UpperLeft),
+        "top_center" | "upper_center" => Ok(TopCenter),
+        "upper_right" | "top_right" => Ok(UpperRight),
+        "middle_left" | "center_left" => Ok(MiddleLeft),
+        "center" | "middle_center" => Ok(Center),
+        "middle_right" | "center_right" => Ok(MiddleRight),
+        "lower_left" | "bottom_left" => Ok(LowerLeft),
+        "bottom_center" | "lower_center" => Ok(BottomCenter),
+        "lower_right" | "bottom_right" => Ok(LowerRight),
+        other => Err(EditorError::invalid_input(format!(
+            "不支持的锚点位置: {other}"
+        ))),
+    }
+}
+
+fn resolve_default_pack_code(project: &ProjectFile) -> String {
+    if project.packaging.pack_code == super::styles::Packaging::default().pack_code {
+        super::script_context::current(project)
+            .map(|ctx| ctx.recommended_pack.clone())
+            .unwrap_or_else(|| project.packaging.pack_code.clone())
+    } else {
+        project.packaging.pack_code.clone()
+    }
+}
+
+fn resolve_default_overlay_anchor(pack_code: &str, slot_type: &str) -> super::model::NineGridAnchor {
+    use super::model::NineGridAnchor::*;
+    let is_vertical = super::styles::config(pack_code)
+        .ok()
+        .and_then(|cfg| cfg.slots.get(slot_type).map(|s| s.orientation == "vertical"))
+        .unwrap_or(false);
+    match slot_type {
+        "character_intro" => MiddleLeft,
+        "plot_caption" => if is_vertical { MiddleLeft } else { UpperLeft },
+        "chapter_card" => Center,
+        _ => MiddleRight,
+    }
+}
+
 fn sanitize_file_stem(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -1904,6 +2247,109 @@ fn sanitize_file_stem(name: &str) -> String {
         "output".to_string()
     } else {
         cleaned.trim_matches('_').to_string()
+    }
+}
+
+#[cfg(test)]
+mod overlay_rpc_tests {
+    use super::*;
+    use crate::editor_core::model::{init_project_from_media, MediaAsset};
+
+    #[test]
+    fn overlay_crud_rpcs_add_update_list_delete_and_respect_lock() {
+        let mut p = init_project_from_media(
+            None,
+            MediaAsset {
+                media_id: "m1".into(),
+                path: "ep1.mp4".into(),
+                duration_ms: 20_000,
+                width: 1920,
+                height: 1080,
+                fps: 24.0,
+                has_audio: true,
+                size_bytes: 0,
+                sha256_prefix: "a".into(),
+                preview: None,
+            },
+        );
+        p.packaging.pack_code = "gufeng_ink".into();
+        let path = Path::new("ep1.hmproj.json");
+
+        let added = execute_on_loaded_project(
+            "overlay.add",
+            &json!({
+                "slot_type": "plot_caption",
+                "text": "太官署后堂",
+                "start_ms": 200,
+                "duration_ms": 2600,
+                "fields": { "time_label": "日 · 内" }
+            }),
+            &mut p,
+            path,
+        )
+        .unwrap();
+        let ov_id = added["overlay"]["overlay_id"].as_str().unwrap().to_string();
+        assert_eq!(added["count"], 1);
+        assert_eq!(added["overlay"]["slot_type"], "plot_caption");
+
+        let listed = execute_on_loaded_project(
+            "overlay.list",
+            &json!({ "slot_type": "plot_caption" }),
+            &mut p,
+            path,
+        )
+        .unwrap();
+        assert_eq!(listed["count"], 1);
+
+        let updated = execute_on_loaded_project(
+            "overlay.update",
+            &json!({
+                "overlay_id": ov_id,
+                "start_ms": 1000,
+                "end_ms": 3800,
+                "fields": { "subtitle": "后堂问责" }
+            }),
+            &mut p,
+            path,
+        )
+        .unwrap();
+        assert_eq!(updated["overlay"]["start_ms"], 1000);
+        assert_eq!(updated["overlay"]["end_ms"], 3800);
+        assert_eq!(updated["overlay"]["design"]["fields"]["time_label"], "日 · 内");
+        assert_eq!(updated["overlay"]["design"]["fields"]["subtitle"], "后堂问责");
+
+        // 仅传 start_ms 时保持原卡片时长（2800ms），不会把卡片拉长或报错
+        let moved = execute_on_loaded_project(
+            "overlay.update",
+            &json!({
+                "overlay_id": ov_id,
+                "start_ms": 1200
+            }),
+            &mut p,
+            path,
+        )
+        .unwrap();
+        assert_eq!(moved["overlay"]["start_ms"], 1200);
+        assert_eq!(moved["overlay"]["end_ms"], 4000);
+
+        let bad_scale = execute_on_loaded_project(
+            "overlay.update",
+            &json!({ "overlay_id": ov_id, "scale": 9.9 }),
+            &mut p,
+            path,
+        )
+        .unwrap_err();
+        assert!(bad_scale.message.contains("scale"));
+
+        let deleted = execute_on_loaded_project(
+            "overlay.delete",
+            &json!({ "overlay_id": ov_id }),
+            &mut p,
+            path,
+        )
+        .unwrap();
+        assert_eq!(deleted["count"], 0);
+        assert!(p.overlays.is_empty());
     }
 }
 

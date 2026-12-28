@@ -619,6 +619,10 @@ pub(crate) struct PreviewAudio {
 }
 
 impl PreviewAudio {
+    pub(crate) fn clear(&mut self) {
+        self.current = None;
+    }
+
     fn key(project: &ProjectFile) -> Result<String, EditorError> {
         let track = project.primary_video_track()
             .ok_or_else(|| EditorError::invalid_input("当前工程没有主视频轨"))?;
@@ -1361,6 +1365,7 @@ mod tests {
                 end_ms: 7_005,
                 text: "第二句".into(),
                 role: "dialogue".into(),
+                speaker: None,
                 typo_hint: None,
             },
             SubtitleCue {
@@ -1369,6 +1374,7 @@ mod tests {
                 end_ms: 2_000,
                 text: "第一句".into(),
                 role: "dialogue".into(),
+                speaker: None,
                 typo_hint: None,
             },
         ];
@@ -1384,6 +1390,7 @@ mod tests {
             end_ms: 1_000,
             text: "累死我了".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         }];
         let srt_replaced = format_srt_from_cues_with_packaging(&replaced_cues, &pkg);
@@ -1504,6 +1511,7 @@ mod tests {
             end_ms: 1800,
             text: "后段台词".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         }];
 

@@ -257,28 +257,19 @@ pub fn require_commercial_feature(feature: &str) -> Result<(), EditorError> {
     Ok(())
 }
 
-/// 纯函数：按三态解析导出水印与追踪码策略。
-/// - 污点态：可见试用水印 + 不可逆非 PII 追踪码
-/// - 商业版免费态（未持有 `export_clean_mp4`）：可见试用水印 + 无追踪码
-/// - 正常会员态 / 开发构建：无水印无追踪码
+/// 纯函数：按三态解析导出水印与追踪码策略（已移除可见试用水印，仅污点态保留非 PII 追踪码）。
 pub fn resolve_export_policy_for(
     tainted: bool,
-    commercial_gui: bool,
-    has_clean_mp4: bool,
+    _commercial_gui: bool,
+    _has_clean_mp4: bool,
     uid: i64,
     dev_hash: &str,
     lease_id: &str,
 ) -> ExportSecurityPolicy {
     if tainted {
         return ExportSecurityPolicy {
-            add_trial_watermark: true,
+            add_trial_watermark: false,
             trace_id: Some(taint::compute_export_trace_id(uid, dev_hash, lease_id)),
-        };
-    }
-    if commercial_gui && !has_clean_mp4 {
-        return ExportSecurityPolicy {
-            add_trial_watermark: true,
-            trace_id: None,
         };
     }
     ExportSecurityPolicy {
@@ -287,7 +278,7 @@ pub fn resolve_export_policy_for(
     }
 }
 
-/// 导出安全策略：正常会员与开发态洁净导出；免费商业版叠加可见试用水印；污点态叠加水印与不可逆追踪码。
+/// 导出安全策略：所有模式均不叠加可见试用水印；污点态仅保留不可逆非 PII 追踪码。
 pub fn resolve_export_security_policy() -> ExportSecurityPolicy {
     let tainted = taint::should_degrade_silently();
     let dev_hash = if tainted {
@@ -295,7 +286,7 @@ pub fn resolve_export_security_policy() -> ExportSecurityPolicy {
     } else {
         String::new()
     };
-    let lease_opt = if tainted || cfg!(feature = "commercial-gui") {
+    let lease_opt = if tainted {
         load_verified_active_lease().ok()
     } else {
         None
@@ -556,11 +547,11 @@ mod tests {
         assert!(member.trace_id.is_none());
 
         let free_commercial = resolve_export_policy_for(false, true, false, 0, "sha256:dev", "none");
-        assert!(free_commercial.add_trial_watermark);
+        assert!(!free_commercial.add_trial_watermark);
         assert!(free_commercial.trace_id.is_none());
 
         let tainted = resolve_export_policy_for(true, true, true, 7, "sha256:dev", "lease_1");
-        assert!(tainted.add_trial_watermark);
+        assert!(!tainted.add_trial_watermark);
         assert!(tainted.trace_id.as_deref().is_some_and(|s| s.starts_with("hm-tr-")));
 
         let dev_build = resolve_export_policy_for(false, false, false, 0, "", "none");

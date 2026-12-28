@@ -333,7 +333,7 @@ pub fn run_post_finish(
             .arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin))
             .arg(&script_path)
             .args(["-map", "[vfin]", "-map", "0:a?", "-c:a", "copy"]);
-        cmd.args(render::build_encoder_args(enc));
+        cmd.args(render::build_encoder_args_for_resolution(enc, project.width, project.height));
         cmd.args(["-movflags", "+faststart"]).arg(&enhanced_path);
         let out = cmd.output().map_err(|e| e.to_string())?;
         if out.status.success() {
@@ -516,6 +516,10 @@ mod tests {
                 flip_horizontal: false,
                 rotation: 0,
                 cloud_ref: None,
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None,
             },
             TrackClip {
                 clip_id: "c2".into(),
@@ -533,6 +537,10 @@ mod tests {
                 flip_horizontal: false,
                 rotation: 0,
                 cloud_ref: None,
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None,
             },
         ];
         p.time_jumps.push(TimeJumpInsert {
@@ -625,6 +633,10 @@ mod tests {
                 flip_horizontal: false,
                 rotation: 0,
                 cloud_ref: None,
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None,
             },
             TrackClip {
                 clip_id: "c2".into(),
@@ -642,6 +654,10 @@ mod tests {
                 flip_horizontal: false,
                 rotation: 0,
                 cloud_ref: None,
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None,
             },
         ];
         p.time_jumps.push(TimeJumpInsert {
@@ -671,6 +687,7 @@ mod tests {
             end_ms: 700,
             text: "精修测试字幕".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
 

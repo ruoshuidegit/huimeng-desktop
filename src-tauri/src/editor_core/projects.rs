@@ -36,32 +36,14 @@ pub struct ProjectSummary {
     pub updated_at: String,
     pub modified_secs: u64,
     pub disk_bytes: u64,
+    #[serde(default)]
+    pub cache_bytes: u64,
+    #[serde(default)]
+    pub cloud_cache_bytes: u64,
 }
 
 pub fn projects_root_dir() -> Result<PathBuf, EditorError> {
     Ok(editor_data_root()?.join("projects"))
-}
-
-fn dir_size_bytes(dir: &Path) -> u64 {
-    let mut total: u64 = 0;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&path));
-        } else if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total
 }
 
 fn sanitize_project_folder_prefix(raw: &str) -> String {
@@ -148,6 +130,10 @@ pub fn summarize_project(project_path: &Path) -> Result<ProjectSummary, EditorEr
         }
     });
 
+    let refs = super::storage::collect_project_referenced_paths(&project);
+    let cache_bytes = super::storage::inspect_project_cache_targets_with_refs(&proj_dir, &refs).1;
+    let cloud_cache_bytes = super::storage::project_cloud_cache_bytes_with_refs(&refs);
+
     Ok(ProjectSummary {
         project_id: project.project_id.clone(),
         name: project.name.clone(),
@@ -172,7 +158,9 @@ pub fn summarize_project(project_path: &Path) -> Result<ProjectSummary, EditorEr
         cloud_source_label,
         updated_at: project.updated_at.clone(),
         modified_secs,
-        disk_bytes: dir_size_bytes(&proj_dir),
+        disk_bytes: super::storage::dir_size_bytes(&proj_dir),
+        cache_bytes,
+        cloud_cache_bytes,
     })
 }
 
@@ -290,18 +278,28 @@ pub fn delete_project_in(root: &Path, project_path: &Path) -> Result<Value, Edit
         ));
     }
 
+    let freed_project_bytes = super::storage::dir_size_bytes(&canon_dir);
     fs::remove_dir_all(&canon_dir)
         .map_err(|err| EditorError::io_error(format!("删除工程目录失败: {err}")))?;
 
     Ok(json!({
         "deleted_project_path": dunce::simplified(project_path).display().to_string(),
-        "deleted_dir": dunce::simplified(&canon_dir).display().to_string()
+        "deleted_dir": dunce::simplified(&canon_dir).display().to_string(),
+        "freed_project_bytes": freed_project_bytes,
+        "total_freed_bytes": freed_project_bytes
     }))
 }
 
 pub fn delete_project(project_path: &Path) -> Result<Value, EditorError> {
-    let root = projects_root_dir()?;
-    delete_project_in(&root, project_path)
+    let out = super::storage::delete_project_with_options(project_path, false)?;
+    Ok(json!({
+        "deleted_project_path": out.deleted_project_path,
+        "deleted_dir": out.deleted_dir,
+        "freed_project_bytes": out.freed_project_bytes,
+        "freed_cloud_cache_bytes": out.freed_cloud_cache_bytes,
+        "deleted_cloud_cache_files": out.deleted_cloud_cache_files,
+        "total_freed_bytes": out.total_freed_bytes
+    }))
 }
 
 #[cfg(test)]
@@ -339,6 +337,7 @@ mod tests {
             end_ms: 1500,
             text: "你好世界".into(),
             role: "narrator".into(),
+            speaker: None,
             typo_hint: None,
         });
         let p1_path = root.join("ep1").join("project.hmproj.json");

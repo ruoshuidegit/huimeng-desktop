@@ -924,6 +924,206 @@
 .hm-tool-dialog::backdrop {
   background: rgba(0, 0, 0, 0.72);
   backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.hm-tool-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.hm-dialog-close-x {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.hm-proj-thumb img,
+.hm-proj-row-thumb img,
+.hm-hub-promo-img,
+.hm-hub-brand-logo {
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+.hm-delete-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12px;
+  color: #cfd5e8;
+}
+
+.hm-delete-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hm-delete-row strong {
+  font-variant-numeric: tabular-nums;
+  color: #edf0f7;
+  white-space: nowrap;
+}
+
+.hm-delete-path {
+  font-size: 11px;
+  color: #8f98b3;
+  word-break: break-all;
+}
+
+.hm-delete-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(14, 165, 233, 0.08);
+  cursor: pointer;
+  line-height: 1.45;
+}
+
+.hm-delete-check input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: #38bdf8;
+}
+
+.hm-delete-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #9ba4be;
+}
+
+.hm-delete-warning {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(244, 63, 94, 0.42);
+  background: rgba(225, 29, 72, 0.12);
+  color: #fecdd3;
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-delete-warning-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hm-delete-warning-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11px;
+  color: #fda4af;
+}
+
+.hm-storage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hm-storage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hm-storage-head h3 {
+  margin: 0;
+}
+
+.hm-storage-summary {
+  font-size: 12px;
+  color: #b8c0d8;
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-storage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-storage-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  cursor: pointer;
+}
+
+.hm-storage-row.is-empty {
+  opacity: 0.62;
+  cursor: default;
+}
+
+.hm-storage-row input[type="checkbox"] {
+  accent-color: var(--primary-color, #5ea1ff);
+}
+
+.hm-storage-row-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hm-storage-row-info strong {
+  font-size: 12px;
+  color: #edf0f7;
+}
+
+.hm-storage-row-info span {
+  font-size: 11px;
+  color: #8f98b3;
+}
+
+.hm-storage-size {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cfd5e8;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hm-storage-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #9ba4be;
+}
+
+.hm-storage-pill {
+  margin-left: 4px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 
 .hm-tool-result-box {

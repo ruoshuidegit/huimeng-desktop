@@ -212,9 +212,13 @@ pub fn trim_main(
         let target = project.primary_video_track_mut()
             .and_then(|t| t.clips.iter_mut().find(|c| c.clip_id == id))
             .ok_or_else(|| EditorError::not_found("未找到要修剪的画面片段"))?;
+        let head_delta = ((source as f64 - target.source_in_ms as f64) / rate).round() as i64;
+        let (ve, spans) = super::model::shift_flashback_spans(target, head_delta, duration);
         target.start_ms = start;
         target.source_in_ms = source;
         target.duration_ms = duration;
+        target.visual_effect = ve;
+        target.flashback_spans = spans;
         target.fade_in_ms = target.fade_in_ms.min(duration);
         target.fade_out_ms = target.fade_out_ms.min(duration - target.fade_in_ms);
         // 字幕、配乐、标记、其他画面均保留绝对时码；A1 直接使用主轨的源区间。
@@ -232,8 +236,11 @@ pub fn trim_main(
         .ok_or_else(|| EditorError::not_found("主轨不存在"))?;
     for c in &mut track.clips {
         if c.clip_id == id {
+            let (ve, spans) = super::model::shift_flashback_spans(c, ripple.head, duration);
             c.source_in_ms = source;
             c.duration_ms = duration;
+            c.visual_effect = ve;
+            c.flashback_spans = spans;
             c.fade_in_ms = c.fade_in_ms.min(duration);
             c.fade_out_ms = c.fade_out_ms.min(duration - c.fade_in_ms);
         } else if c.start_ms >= ripple.old_end && ripple.new_end != ripple.old_end {
@@ -290,6 +297,7 @@ mod tests {
             role: "dialogue".into(),
             start_ms: s,
             end_ms: e,
+            speaker: None,
             typo_hint: None,
         })
         .collect();

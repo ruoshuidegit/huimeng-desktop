@@ -907,6 +907,7 @@ mod tests {
             end_ms: 4500,
             text: "对白".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         let clip_id = p.tracks[0].clips[0].clip_id.clone();
@@ -1029,6 +1030,7 @@ mod tests {
             end_ms: 1200,
             text: "被切开的台词".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         let issues = audit_subtitle_cut_boundaries(&p);

@@ -56,6 +56,8 @@ pub struct SpeedStrategy {
     pub target_duration_ms: Option<u64>,
     pub auto_intros: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_scene_cards: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intro_min_duration_ms: Option<u64>,
     pub protect_dialogue: bool,
     #[serde(default = "default_true")]
@@ -80,6 +82,7 @@ impl Default for SpeedStrategy {
             points: Vec::new(),
             target_duration_ms: None,
             auto_intros: false,
+            auto_scene_cards: None,
             intro_min_duration_ms: None,
             protect_dialogue: true,
             protect_landscape_speed: true,
@@ -94,6 +97,10 @@ impl Default for SpeedStrategy {
 impl SpeedStrategy {
     pub fn is_aggressive(&self) -> bool {
         self.trim_aggressiveness == "aggressive"
+    }
+
+    pub fn should_plan_scene_cards(&self) -> bool {
+        self.auto_scene_cards.unwrap_or(self.auto_intros)
     }
 
     fn policy(&self) -> &str {

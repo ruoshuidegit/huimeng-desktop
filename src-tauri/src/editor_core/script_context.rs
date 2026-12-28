@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ScriptContext {
     pub source_name: String,
     // 旧工程没有来源和结构化导演意见，只读显示，不能冒充 Codex 的分析结果。
@@ -27,7 +27,7 @@ pub struct ScriptContext {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ScriptScene {
     pub title: String,
     pub mood: String,
@@ -37,11 +37,17 @@ pub struct ScriptScene {
     /// 真实分镜场次索引（0-based，对齐 `cloud_ref.scene_position` 与 `第N场` 标签）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_position: Option<i64>,
+    /// 场次地点（如「太官署后堂」「秦地官道旁」），用于自动规划场景介绍卡。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// 场次时辰/内外景（如「日 内」「晨 外」），用于场景介绍卡 time_label。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<String>,
     pub direction: Option<SceneDirection>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SilenceWindow {
     /// `"whole"` | `"head"` | `"tail"` | `"range"`
     pub mode: String,
@@ -52,7 +58,6 @@ pub struct SilenceWindow {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct SceneDirection {
     pub beat: String,
     pub intent: String,
@@ -100,8 +105,7 @@ pub struct SceneDirection {
     pub silence_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Character {
     pub name: String,
     pub identity: String,
@@ -167,6 +171,8 @@ impl ScriptContext {
                     || s.scene_position.is_some_and(|v| v < 0)
                     || !text(&s.title, 60)
                     || !text(&s.mood, 40)
+                    || s.location.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 40))
+                    || s.time_of_day.as_deref().is_some_and(|v| !v.is_empty() && !text(v, 24))
                     || s.cue_id.as_ref().is_some_and(|id| id.len() > 128)
                     || !text(&d.beat, 120)
                     || !text(&d.intent, 100)
@@ -459,6 +465,39 @@ pub fn score_plan_from_script(p: &ProjectFile, context: &ScriptContext) -> Optio
     super::story_music::build_score_plan_from_episode(&shadow, density)
 }
 
+pub fn apply_initial(
+    p: &mut ProjectFile,
+    context: ScriptContext,
+    pack_code: Option<&str>,
+) -> Result<(), EditorError> {
+    context.validate()?;
+    let mut packaging = p.packaging.clone();
+    if let Some(code) = pack_code {
+        packaging.pack_code = code.to_owned();
+        packaging.validate()?;
+    }
+    if p.score_plan.is_none() {
+        p.score_plan = score_plan_from_script(p, &context);
+    }
+    if p.project_score.is_none() {
+        p.project_score = Some(super::model::ProjectScore {
+            revision: 1,
+            source: "auto".to_string(),
+            profile: Some(super::model::ScoreProfile {
+                era: context.era.chars().take(48).collect(),
+                genre: context.genre.chars().take(64).collect(),
+                style: context.style.chars().take(80).collect(),
+                tone: context.tone.chars().take(80).collect(),
+                palette: context.palette.chars().take(200).collect(),
+            }),
+        });
+    }
+    p.script_context = Some(context);
+    p.packaging = packaging;
+    infer_flashback_effects_from_script_context(p);
+    Ok(())
+}
+
 pub fn apply(
     p: &mut ProjectFile,
     context: ScriptContext,
@@ -489,9 +528,139 @@ pub fn apply(
     }
     p.script_context = Some(context);
     p.packaging = packaging;
+    infer_flashback_effects_from_script_context(p);
     p.revision = p.revision.saturating_add(1);
     p.touch();
     Ok(())
+}
+
+fn is_flashback_script_scene(scene: &ScriptScene) -> bool {
+    const KEYS: [&str; 6] = ["回忆", "闪回", "往事", "前尘", "梦境", "梦中"];
+    let mut parts = vec![
+        scene.title.as_str(),
+        scene.mood.as_str(),
+        scene.location.as_deref().unwrap_or(""),
+    ];
+    if let Some(dir) = scene.direction.as_ref() {
+        parts.push(dir.beat.as_str());
+        parts.push(dir.edit_hint.as_str());
+    }
+    parts.into_iter().any(|txt| KEYS.iter().any(|k| txt.contains(k)))
+}
+
+/// 当云端尚未下发 flashback_plan 时，根据 script_context.scenes 兜底推断回忆区间与闪白/黑场转场。
+pub fn infer_flashback_effects_from_script_context(p: &mut ProjectFile) -> usize {
+    let Some(ctx) = p.script_context.as_ref().cloned() else {
+        return 0;
+    };
+    if ctx.scenes.is_empty() {
+        return 0;
+    }
+    let total_ms = p.total_duration_ms();
+    if total_ms == 0 {
+        return 0;
+    }
+    let has_any_fb = p
+        .primary_video_track()
+        .is_some_and(|t| t.clips.iter().any(|c| c.visual_effect.as_deref() == Some("flashback")));
+    if has_any_fb {
+        return 0;
+    }
+
+    let scene_spans = video_scene_spans(p);
+    let mut fb_ranges: Vec<(u64, u64)> = Vec::new();
+    for (idx, sc) in ctx.scenes.iter().enumerate() {
+        if !is_flashback_script_scene(sc) {
+            continue;
+        }
+        let range = if let Some(sp) = sc.scene_position {
+            scene_spans
+                .iter()
+                .find(|&&(s_pos, _, _)| s_pos == sp)
+                .map(|&(_, s, e)| (s, e))
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let s = ((total_ms as f64) * (sc.position.min(10_000) as f64) / 10_000.0).round() as u64;
+            let next_pos = ctx
+                .scenes
+                .get(idx + 1)
+                .map(|n| n.position.min(10_000))
+                .unwrap_or(10_000);
+            let e = ((total_ms as f64) * (next_pos as f64) / 10_000.0).round() as u64;
+            (s, e.max(s))
+        });
+        if range.1.saturating_sub(range.0) >= 400 {
+            fb_ranges.push(range);
+        }
+    }
+    if fb_ranges.is_empty() {
+        return 0;
+    }
+
+    let Some(vt) = p.primary_video_track_mut() else {
+        return 0;
+    };
+    let mut tagged = 0usize;
+    let mut prev_ends_fb = false;
+    for i in 0..vt.clips.len() {
+        let cs = vt.clips[i].start_ms;
+        let ce = vt.clips[i].end_ms();
+        let dur = vt.clips[i].duration_ms;
+        let min_dur = if i > 0 {
+            vt.clips[i - 1].duration_ms.min(dur)
+        } else {
+            dur
+        };
+        let mut local_spans: Vec<super::model::FlashbackSpan> = Vec::new();
+        for &(fs, fe) in &fb_ranges {
+            let s = fs.max(cs);
+            let e = fe.min(ce);
+            if e.saturating_sub(s) >= 400 {
+                let ls = s - cs;
+                let le = e - cs;
+                let starts_head = ls <= 120;
+                let ends_tail = le >= dur.saturating_sub(200);
+                local_spans.push(super::model::FlashbackSpan {
+                    start_ms: ls,
+                    end_ms: le,
+                    flash_in_ms: if starts_head && i > 0 && !prev_ends_fb && min_dur >= 1200 {
+                        0
+                    } else {
+                        300.min((le - ls) / 2)
+                    },
+                    flash_out_ms: if ends_tail { 0 } else { 200.min((le - ls) / 2) },
+                });
+            }
+        }
+        if !local_spans.is_empty() {
+            tagged += 1;
+            let covered: u64 = local_spans.iter().map(|sp| sp.end_ms - sp.start_ms).sum();
+            let starts_head = local_spans[0].start_ms <= 120;
+            let ends_tail = local_spans
+                .last()
+                .is_some_and(|sp| sp.end_ms >= dur.saturating_sub(200));
+            if starts_head && i > 0 && !prev_ends_fb && min_dur >= 1200 {
+                vt.clips[i].transition = Some("fadewhite".to_string());
+                vt.clips[i].transition_duration_ms = Some(300);
+            }
+            vt.clips[i].visual_effect = Some("flashback".to_string());
+            if covered.saturating_mul(100) >= dur.saturating_mul(92) && i > 0 {
+                vt.clips[i].flashback_spans = None;
+            } else {
+                vt.clips[i].flashback_spans = Some(local_spans);
+            }
+            prev_ends_fb = ends_tail;
+        } else {
+            if prev_ends_fb && i > 0 && min_dur >= 1200 && vt.clips[i].transition.is_none() {
+                vt.clips[i].transition = Some("fadewhite".to_string());
+                vt.clips[i].transition_duration_ms = Some(200);
+            }
+            prev_ends_fb = false;
+        }
+    }
+    tagged
 }
 
 /// 从片段或标记标题解析 0-based 场次号：支持 `第N场`、`#N-`、`scN`/`sceneN`/`sN_`/`sN-`。
@@ -634,6 +803,8 @@ mod tests {
             position,
             cue_id: None,
             scene_position: None,
+            location: None,
+            time_of_day: None,
             direction: Some(SceneDirection {
                 beat: "节拍".into(),
                 intent: "意图".into(),
@@ -703,7 +874,12 @@ mod tests {
                     scene_position: sp,
                     position: i as i64,
                     sha256: None,
+                    ..Default::default()
                 }),
+                transition: None,
+                transition_duration_ms: None,
+                visual_effect: None,
+                flashback_spans: None,
             })
             .collect();
         p.tracks = vec![Track {

@@ -50,6 +50,7 @@ pub mod speed_apply;
 pub mod speed_media;
 pub mod speed_policy;
 pub mod stems;
+pub mod storage;
 pub mod story_music;
 pub mod styles;
 pub mod subtitles;

@@ -53,6 +53,8 @@ pub struct SmartPlan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intro_cards: Vec<super::cast_intro::Intro>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_cards: Vec<super::cast_intro::SceneCard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_subtitles: Vec<super::model::SubtitleCue>,
     pub removals: Vec<Removal>,
     pub warnings: Vec<String>,
@@ -806,6 +808,7 @@ fn build_plan(
         duration_ms: plan.duration_ms,
         decisions,
         intro_cards: Vec::new(),
+        scene_cards: Vec::new(),
         auto_subtitles: Vec::new(),
         removals: cuts,
         warnings,
@@ -964,9 +967,12 @@ pub fn generate(
         .map(|w| w.protected || w.dubbed || (strategy.protect_dialogue && w.dialogue))
         .collect();
     let names = super::cast_intro::roster(&next, strategy);
+    // 在独立副本上按需补齐云端角色定妆图与分镜人物/地点元数据，不改变 next 的 input_key 基线。
+    let mut analysis_ctx = next.clone();
+    let _ = super::cloud::hydrate_editing_context_sync(&mut analysis_ctx);
     let mut review = codex_cut::analyze(
         &tools,
-        &next,
+        &analysis_ctx,
         &ranges,
         &protected,
         &motions,
@@ -990,9 +996,11 @@ pub fn generate(
         &raw_motions,
         work_dir,
     )?;
+    // 同步 build_plan 生成的变速派生素材引用，确保规划人物/场景卡时可定位 rendered_media_id。
+    analysis_ctx.source_media.clone_from(&next.source_media);
+    let (cards, scene_cards, notes) =
+        super::speed_apply::plan_intros_and_scenes(&analysis_ctx, &plan, strategy, sightings, &tools)?;
     if !names.is_empty() {
-        let (cards, notes) =
-            super::speed_apply::plan_intros(&next, &plan, strategy, sightings, &tools)?;
         plan.intro_cards = cards;
         plan.warnings.extend(notes);
     } else if chosen.auto_intros && super::script_context::current(&next).is_none_or(|ctx| ctx.characters.is_empty()) {
@@ -1007,6 +1015,7 @@ pub fn generate(
     {
         plan.warnings.push("包装轨已锁定，保留已有包装".into());
     }
+    plan.scene_cards = scene_cards;
     let adjusted = plan
         .decisions
         .iter()
@@ -1021,6 +1030,9 @@ pub fn generate(
     }
     if !plan.intro_cards.is_empty() {
         changes.push(format!("人物登场卡 {} 张", plan.intro_cards.len()));
+    }
+    if !plan.scene_cards.is_empty() {
+        changes.push(format!("场景介绍卡 {} 张", plan.scene_cards.len()));
     }
     if !auto_subtitles.is_empty() {
         changes.push(format!("台词字幕 {} 条", auto_subtitles.len()));
@@ -1043,6 +1055,7 @@ pub fn generate(
     let draft = if adjusted == 0
         && plan.removals.is_empty()
         && plan.intro_cards.is_empty()
+        && plan.scene_cards.is_empty()
         && plan.auto_subtitles.is_empty()
     {
         next.last_polish_review = Some(super::model::PolishReviewRecord {
@@ -1509,6 +1522,7 @@ mod tests {
             end_ms: 5600,
             text: "快跑".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         p.overlays.push(OverlayItem {
@@ -1682,6 +1696,7 @@ mod tests {
             end_ms: 2800,
             text: "尾声".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         let ew = windows(&ending, &agg, &[(2100, 2800)]).unwrap();

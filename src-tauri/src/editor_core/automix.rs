@@ -981,6 +981,7 @@ mod tests {
             end_ms: 4_000,
             text: "第一句".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         assert_eq!(dialogue_focus_spans(&proj), vec![(2_000, 4_000)]);

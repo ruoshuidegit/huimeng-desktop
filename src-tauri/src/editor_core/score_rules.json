@@ -241,6 +241,21 @@
         "幽默",
         "喜剧",
         "俏皮"
+      ],
+      "valence": "positive",
+      "forbidden_tags": [
+        "悲伤",
+        "虐恋",
+        "催泪",
+        "苦情",
+        "暗黑",
+        "压抑",
+        "恐怖",
+        "sad",
+        "lament",
+        "tragic",
+        "dark",
+        "horror"
       ]
     },
     {
@@ -312,6 +327,18 @@
         "街市",
         "轻松",
         "校园"
+      ],
+      "valence": "neutral",
+      "forbidden_tags": [
+        "悲伤",
+        "虐恋",
+        "催泪",
+        "苦情",
+        "恐怖",
+        "sad",
+        "lament",
+        "tragic",
+        "horror"
       ]
     }
   ],
@@ -320,6 +347,7 @@
     "electronic_scifi",
     "jazz_blues",
     "rock_metal",
+    "comedy_light",
     "modern_urban",
     "orchestral_cinematic",
     "fallback"
@@ -391,6 +419,25 @@
       "normal": "电吉他奏主题，另一把吉他用中音区和弦应答，贝斯承托低部，底鼓与通鼓接力推进",
       "dark": "贝斯低音延宕，电吉他反馈缓慢抬升，落地嗵鼓隔拍闷击",
       "shock": "电吉他闷音切分疾奏，失真贝斯与底鼓短促齐落"
+    },
+    "comedy_light": {
+      "keywords": [
+        "喜剧",
+        "轻喜",
+        "搞笑",
+        "诙谐",
+        "幽默",
+        "沙雕",
+        "逗趣",
+        "俏皮",
+        "comedy",
+        "funny",
+        "lively"
+      ],
+      "use_profile_guofeng_players": false,
+      "normal": "木吉他轻巧拨弦与清亮木管交接短主题，电贝斯稳住弹性根音，轻快沙锤与小打点缀笑点转折",
+      "dark": "低音拨弦轻巧收束，木管短暂悬置制造反差笑点，不转入悲情大提琴或虐恋钢琴",
+      "shock": "电贝斯与铜管短促合奏卡点，轻巧打击迅速收尾保持反差诙谐"
     },
     "modern_urban": {
       "keywords": [

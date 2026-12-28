@@ -694,7 +694,11 @@ pub fn run() {
             editor_bridge::editor_list_projects,
             editor_bridge::editor_rename_project,
             editor_bridge::editor_duplicate_project,
+            editor_bridge::editor_inspect_project_delete,
             editor_bridge::editor_delete_project,
+            editor_bridge::editor_clear_project_cache,
+            editor_bridge::editor_storage_overview,
+            editor_bridge::editor_cleanup_storage,
             editor_bridge::editor_close_project,
             editor_bridge::editor_tool_list,
             editor_bridge::editor_run_tool,
@@ -831,6 +835,15 @@ pub fn run() {
                     eprintln!("[editor] 初始化本地自动剪辑服务失败：{err}");
                 }
             }
+            tauri::async_runtime::spawn_blocking(|| {
+                let gc = editor_core::storage::gc_stale_temp_dirs();
+                if gc.removed_entries > 0 || gc.freed_bytes > 0 {
+                    eprintln!(
+                        "[editor] 启动清理残留临时目录：{} 项，释放 {} 字节",
+                        gc.removed_entries, gc.freed_bytes
+                    );
+                }
+            });
             let allow_editor_only_override =
                 !cfg!(all(not(debug_assertions), feature = "commercial-gui"));
             let editor_only = cfg!(feature = "editor-only")

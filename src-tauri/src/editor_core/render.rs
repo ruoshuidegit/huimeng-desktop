@@ -47,81 +47,6 @@ pub(crate) fn format_atempo_chain(speed: f64) -> String {
     parts.concat()
 }
 
-/// Pure-Rust 5x7 bitmap font (uppercase letters + space) to render trial watermark PNG without libfreetype.
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        _ => [0, 0, 0, 0, 0, 0, 0],
-    }
-}
-
-fn write_trial_watermark_png(path: &Path, frame_w: u32) -> Result<(u32, u32), EditorError> {
-    let text = "HUIMENG TRIAL";
-    let scale = (frame_w / 360).clamp(2, 5);
-    let pad_x = scale * 4;
-    let pad_y = scale * 3;
-    let char_step = 6 * scale;
-    let w = (text.chars().count() as u32) * char_step - scale + pad_x * 2;
-    let h = 7 * scale + pad_y * 2;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = ((y * w + x) * 4) as usize;
-            rgba[idx] = 16;
-            rgba[idx + 1] = 16;
-            rgba[idx + 2] = 20;
-            rgba[idx + 3] = 110;
-        }
-    }
-    for (ci, ch) in text.chars().enumerate() {
-        let rows = glyph_5x7(ch);
-        let base_x = pad_x + (ci as u32) * char_step;
-        for (ry, bits) in rows.iter().enumerate() {
-            for rx in 0..5u32 {
-                if (bits >> (4 - rx)) & 1 == 1 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = base_x + rx * scale + sx;
-                            let py = pad_y + (ry as u32) * scale + sy;
-                            if px < w && py < h {
-                                let idx = ((py * w + px) * 4) as usize;
-                                rgba[idx] = 255;
-                                rgba[idx + 1] = 255;
-                                rgba[idx + 2] = 255;
-                                rgba[idx + 3] = 195;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let file = fs::File::create(path)
-        .map_err(|err| EditorError::io_error(format!("创建水印图层失败: {err}")))?;
-    let mut encoder = png::Encoder::new(file, w, h);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|err| EditorError::io_error(format!("写入水印头失败: {err}")))?;
-    writer
-        .write_image_data(&rgba)
-        .map_err(|err| EditorError::io_error(format!("写入水印像素失败: {err}")))?;
-    Ok((w, h))
-}
-
 pub(crate) fn canonical_path_key(path: &Path) -> String {
     fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -130,12 +55,69 @@ pub(crate) fn canonical_path_key(path: &Path) -> String {
 }
 
 pub fn build_encoder_args(encoder: &str) -> Vec<&'static str> {
-    match encoder {
-        "h264_videotoolbox" => vec!["-c:v", "h264_videotoolbox", "-b:v", "6M", "-pix_fmt", "yuv420p"],
-        "h264_nvenc" => vec!["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"],
-        "h264_qsv" => vec!["-c:v", "h264_qsv", "-b:v", "6M", "-pix_fmt", "yuv420p"],
-        "h264_amf" => vec!["-c:v", "h264_amf", "-b:v", "6M", "-pix_fmt", "yuv420p"],
-        _ => vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"],
+    build_encoder_args_for_resolution(encoder, 1920, 1080)
+}
+
+pub fn build_encoder_args_for_resolution(
+    encoder: &str,
+    width: u32,
+    height: u32,
+) -> Vec<&'static str> {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if pixels <= 500_000 {
+        match encoder {
+            "h264_videotoolbox" => {
+                vec!["-c:v", "h264_videotoolbox", "-b:v", "1800k", "-maxrate", "2400k", "-bufsize", "4800k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_nvenc" => {
+                vec!["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-maxrate", "2400k", "-bufsize", "4800k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_qsv" => {
+                vec!["-c:v", "h264_qsv", "-b:v", "1800k", "-maxrate", "2400k", "-bufsize", "4800k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_amf" => {
+                vec!["-c:v", "h264_amf", "-b:v", "1800k", "-maxrate", "2400k", "-bufsize", "4800k", "-pix_fmt", "yuv420p"]
+            }
+            _ => {
+                vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-maxrate", "2400k", "-bufsize", "4800k", "-pix_fmt", "yuv420p"]
+            }
+        }
+    } else if pixels <= 1_000_000 {
+        match encoder {
+            "h264_videotoolbox" => {
+                vec!["-c:v", "h264_videotoolbox", "-b:v", "3500k", "-maxrate", "4800k", "-bufsize", "9600k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_nvenc" => {
+                vec!["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-maxrate", "4800k", "-bufsize", "9600k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_qsv" => {
+                vec!["-c:v", "h264_qsv", "-b:v", "3500k", "-maxrate", "4800k", "-bufsize", "9600k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_amf" => {
+                vec!["-c:v", "h264_amf", "-b:v", "3500k", "-maxrate", "4800k", "-bufsize", "9600k", "-pix_fmt", "yuv420p"]
+            }
+            _ => {
+                vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", "4800k", "-bufsize", "9600k", "-pix_fmt", "yuv420p"]
+            }
+        }
+    } else {
+        match encoder {
+            "h264_videotoolbox" => {
+                vec!["-c:v", "h264_videotoolbox", "-b:v", "6000k", "-maxrate", "8500k", "-bufsize", "17000k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_nvenc" => {
+                vec!["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-maxrate", "8500k", "-bufsize", "17000k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_qsv" => {
+                vec!["-c:v", "h264_qsv", "-b:v", "6000k", "-maxrate", "8500k", "-bufsize", "17000k", "-pix_fmt", "yuv420p"]
+            }
+            "h264_amf" => {
+                vec!["-c:v", "h264_amf", "-b:v", "6000k", "-maxrate", "8500k", "-bufsize", "17000k", "-pix_fmt", "yuv420p"]
+            }
+            _ => {
+                vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-maxrate", "8500k", "-bufsize", "17000k", "-pix_fmt", "yuv420p"]
+            }
+        }
     }
 }
 
@@ -622,9 +604,24 @@ fn compose_with_policy(
         let frames = (frame_at(clip.end_ms()) - frame_at(previous_end)).max(1);
         let sampling = picture_sampling(clip, asset.fps, fps, frames - gap_frames);
         let xform = clip_transform_filter(clip);
-        filters.push(format!(
-            "[{in_idx}:v]{picture_trim},{sampling}{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=start={gap_frames}:color=black:stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS[v{i}]"
-        ));
+        let dur_s = (frames as f64 / fps).max(0.04);
+        let fb_vf = build_flashback_video_filter(clip);
+        let seam_vf = build_seam_transition_filter(&ordered_clips, i, dur_s);
+        if gap_frames > 0 && !fb_vf.is_empty() {
+            let clip_frames = frames.saturating_sub(gap_frames).max(1);
+            filters.push(format!(
+                "[{in_idx}:v]{picture_trim},{sampling}{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,trim=end_frame={clip_frames},setpts=PTS-STARTPTS{fb_vf},format=yuv420p,tpad=start={gap_frames}:color=black:stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS{seam_vf},format=yuv420p[v{i}]"
+            ));
+        } else {
+            let post_fx = if fb_vf.is_empty() && seam_vf.is_empty() {
+                String::new()
+            } else {
+                format!("{fb_vf}{seam_vf},format=yuv420p")
+            };
+            filters.push(format!(
+                "[{in_idx}:v]{picture_trim},{sampling}{xform},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=start={gap_frames}:color=black:stop=-1:stop_mode=clone,trim=end_frame={frames},setpts=PTS-STARTPTS{post_fx}[v{i}]"
+            ));
+        }
         video_inputs.push_str(&format!("[v{i}]"));
         video_concat_count += 1;
         total_video_frames = total_video_frames.saturating_add(frames);
@@ -638,8 +635,9 @@ fn compose_with_policy(
                 };
                 let tempo = format_atempo_chain(speed);
                 let timing = super::ffmpeg::clip_audio_timing(&ordered_clips, i);
+                let fb_af = build_flashback_audio_filter(clip);
                 let line = format!(
-                    "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{cut_denoise_chain}{timing}[a{i}]"
+                    "[{in_idx}:a]atrim=start={src_start:.3}:end={src_end:.3},asetpts=PTS-STARTPTS{tempo},volume={vol:.3},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{fb_af}{cut_denoise_chain}{timing}[a{i}]"
                 );
                 pass1_audio_filters.push(line);
             } else {
@@ -833,36 +831,11 @@ fn compose_with_policy(
         }
     }
 
-    if export_policy.add_trial_watermark {
-        let wm_path = overlay_dir.join("trial_wm.png");
-        let (wm_w, _) = write_trial_watermark_png(&wm_path, w)?;
-        let k = graphic_inputs.len();
-        let input = input_paths.len() + k;
-        let next = format!("vov_{k}");
-        let margin = (w / 40).max(16);
-        let wm_x = w.saturating_sub(wm_w + margin);
-        let wm_y = margin;
-        filters.push(format!(
-            "[{current_v_label}][{input}:v]overlay=x={wm_x}:y={wm_y}:eof_action=repeat[{next}]"
-        ));
-        let wm_dur = rendered_total_ms.max(100) as f64 / 1000.0;
-        graphic_inputs.push((
-            wm_path,
-            wm_dur,
-            Motion {
-                fade_in_ms: 0.,
-                fade_out_ms: 0.,
-                dx: 0.,
-                dy: 0.,
-            },
-        ));
-        current_v_label = next;
-        if let Some(ref tid) = export_policy.trace_id {
-            let tid_bg = tid.clone();
-            std::thread::spawn(move || {
-                super::cloud::cloud_send_integrity_telemetry_silent("wm_degrade", Some(&tid_bg), None);
-            });
-        }
+    if let Some(ref tid) = export_policy.trace_id {
+        let tid_bg = tid.clone();
+        std::thread::spawn(move || {
+            super::cloud::cloud_send_integrity_telemetry_silent("wm_degrade", Some(&tid_bg), None);
+        });
     }
     } // end include_text_layers
 
@@ -1188,9 +1161,9 @@ fn compose_with_policy(
         cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(&filter_script_path);
         cmd.args(["-map", "[export_v]"]);
         if has_any_output_audio {
-            cmd.args(["-map", "[export_a]", "-c:a", "aac", "-b:a", "320k"]);
+            cmd.args(["-map", "[export_a]", "-c:a", "aac", "-b:a", "192k"]);
         }
-        cmd.args(build_encoder_args(enc));
+        cmd.args(build_encoder_args_for_resolution(enc, w, h));
         if let Some(ref tid) = export_policy.trace_id {
             cmd.args(["-metadata", &format!("comment={tid}")]);
         }
@@ -1465,39 +1438,40 @@ fn burn_text_layers_with_policy(
             }
         }
     }
-    if export_policy.add_trial_watermark {
-        let wm_path = overlay_dir.join("trial_wm.png");
-        let (wm_w, _) = write_trial_watermark_png(&wm_path, w)?;
-        let k = graphic_inputs.len();
-        let input = 1 + k;
-        let next = format!("pfov_{k}");
-        let margin = (w / 40).max(16);
-        let wm_x = w.saturating_sub(wm_w + margin);
-        let wm_y = margin;
-        filters.push(format!(
-            "[{current_v_label}][{input}:v]overlay=x={wm_x}:y={wm_y}:eof_action=repeat[{next}]"
-        ));
-        graphic_inputs.push((
-            wm_path,
-            rendered_total_ms.max(100) as f64 / 1000.0,
-            Motion {
-                fade_in_ms: 0.,
-                fade_out_ms: 0.,
-                dx: 0.,
-                dy: 0.,
-            },
-        ));
-        current_v_label = next;
-        let _ = h;
-        if let Some(ref tid) = export_policy.trace_id {
-            let tid_bg = tid.clone();
-            std::thread::spawn(move || {
-                super::cloud::cloud_send_integrity_telemetry_silent("wm_degrade", Some(&tid_bg), None);
-            });
-        }
+    if let Some(ref tid) = export_policy.trace_id {
+        let tid_bg = tid.clone();
+        std::thread::spawn(move || {
+            super::cloud::cloud_send_integrity_telemetry_silent("wm_degrade", Some(&tid_bg), None);
+        });
     }
 
     if graphic_inputs.is_empty() {
+        if let Some(ref tid) = export_policy.trace_id {
+            let out = make_command(&tools.ffmpeg_bin)
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&clean_base)
+                .args([
+                    "-map",
+                    "0",
+                    "-c",
+                    "copy",
+                    "-metadata",
+                    &format!("comment={tid}"),
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&clean_out)
+                .output()
+                .map_err(|err| EditorError::io_error(format!("写入精修追踪元数据失败: {err}")))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(EditorError::io_error(format!(
+                    "封装精修母版失败: {}",
+                    stderr.chars().take(320).collect::<String>()
+                )));
+            }
+            return Ok("copy".into());
+        }
         fs::copy(&clean_base, &clean_out)
             .map_err(|err| EditorError::io_error(format!("复制精修母版失败: {err}")))?;
         return Ok("copy".into());
@@ -1520,7 +1494,7 @@ fn burn_text_layers_with_policy(
         }
         cmd.arg(super::ffmpeg::filter_complex_script_flag(&tools.ffmpeg_bin)).arg(&filter_script);
         cmd.args(["-map", &format!("[{current_v_label}]"), "-map", "0:a?", "-c:a", "copy"]);
-        cmd.args(build_encoder_args(enc));
+        cmd.args(build_encoder_args_for_resolution(enc, w, h));
         if let Some(ref tid) = export_policy.trace_id {
             cmd.args(["-metadata", &format!("comment={tid}")]);
         }
@@ -1548,6 +1522,131 @@ fn burn_text_layers_with_policy(
     Ok(encoder_used)
 }
 
+pub fn build_flashback_video_filter(clip: &TrackClip) -> String {
+    let spans = super::model::normalize_flashback_spans(clip);
+    if spans.is_empty() {
+        return String::new();
+    }
+    let whole_plain = spans.len() == 1
+        && spans[0].start_ms == 0
+        && spans[0].end_ms >= clip.duration_ms.saturating_sub(20)
+        && spans[0].flash_in_ms == 0
+        && spans[0].flash_out_ms == 0;
+    if whole_plain {
+        return ",eq=saturation=0.55:contrast=1.06:brightness=0.02,colorbalance=rs=0.06:gs=0.02:bs=-0.05:rm=0.04:bm=-0.04,vignette=angle=PI/4".to_string();
+    }
+    let en = spans
+        .iter()
+        .map(|sp| {
+            format!(
+                "between(t,{:.3},{:.3})",
+                sp.start_ms as f64 / 1000.0,
+                sp.end_ms as f64 / 1000.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    let mut parts = vec![
+        format!("eq=saturation=0.55:contrast=1.06:brightness=0.02:enable='{en}'"),
+        format!("colorbalance=rs=0.06:gs=0.02:bs=-0.05:rm=0.04:bm=-0.04:enable='{en}'"),
+        format!("vignette=angle=PI/4:enable='{en}'"),
+    ];
+    for sp in &spans {
+        if sp.flash_in_ms > 0 {
+            let s = sp.start_ms as f64 / 1000.0;
+            let fi = (sp.flash_in_ms as f64 / 1000.0).max(0.05);
+            let e = (s + fi).min(sp.end_ms as f64 / 1000.0);
+            let d = e - s;
+            if d > 0.01 {
+                parts.push(format!(
+                    "eq=brightness='0.65*(1-(t-{s:.3})/{d:.3})':saturation='1-0.85*(1-(t-{s:.3})/{d:.3})':enable='between(t,{s:.3},{e:.3})'"
+                ));
+            }
+        }
+        if sp.flash_out_ms > 0 {
+            let e = sp.end_ms as f64 / 1000.0;
+            let fo = (sp.flash_out_ms as f64 / 1000.0).max(0.05);
+            let s = (e - fo).max(sp.start_ms as f64 / 1000.0);
+            let d = e - s;
+            if d > 0.01 {
+                parts.push(format!(
+                    "eq=brightness='0.60*((t-{s:.3})/{d:.3})':saturation='1-0.80*((t-{s:.3})/{d:.3})':enable='between(t,{s:.3},{e:.3})'"
+                ));
+            }
+        }
+    }
+    format!(",{}", parts.join(","))
+}
+
+pub fn build_seam_transition_filter(ordered_clips: &[TrackClip], idx: usize, dur_s: f64) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if idx + 1 < ordered_clips.len() && super::ffmpeg::clip_gap_ms(ordered_clips, idx + 1) == 0 {
+        if let Some(t) = ordered_clips[idx + 1].transition.as_deref() {
+            if t == "fadewhite" || t == "fade" {
+                let default_ms = if t == "fadewhite" { 300 } else { 250 };
+                let trans_ms = ordered_clips[idx + 1]
+                    .transition_duration_ms
+                    .unwrap_or(default_ms)
+                    .clamp(100, 1200);
+                let half_s = (trans_ms as f64 / 2000.0).min(dur_s * 0.4);
+                if half_s >= 0.02 {
+                    let color = if t == "fadewhite" { "white" } else { "black" };
+                    let st = (dur_s - half_s).max(0.0);
+                    parts.push(format!("fade=t=out:st={st:.3}:d={half_s:.3}:color={color}"));
+                }
+            }
+        }
+    }
+    if idx > 0 && super::ffmpeg::clip_gap_ms(ordered_clips, idx) == 0 {
+        if let Some(t) = ordered_clips[idx].transition.as_deref() {
+            if t == "fadewhite" || t == "fade" {
+                let default_ms = if t == "fadewhite" { 300 } else { 250 };
+                let trans_ms = ordered_clips[idx]
+                    .transition_duration_ms
+                    .unwrap_or(default_ms)
+                    .clamp(100, 1200);
+                let half_s = (trans_ms as f64 / 2000.0).min(dur_s * 0.4);
+                if half_s >= 0.02 {
+                    let color = if t == "fadewhite" { "white" } else { "black" };
+                    parts.push(format!("fade=t=in:st=0:d={half_s:.3}:color={color}"));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(",{}", parts.join(","))
+    }
+}
+
+pub fn build_flashback_audio_filter(clip: &TrackClip) -> String {
+    let spans = super::model::normalize_flashback_spans(clip);
+    if spans.is_empty() {
+        return String::new();
+    }
+    let whole = spans.len() == 1
+        && spans[0].start_ms == 0
+        && spans[0].end_ms >= clip.duration_ms.saturating_sub(20);
+    if whole {
+        return ",highpass=f=220,lowpass=f=3600,equalizer=f=900:t=q:w=1.1:g=-2.5".to_string();
+    }
+    let en = spans
+        .iter()
+        .map(|sp| {
+            format!(
+                "between(t,{:.3},{:.3})",
+                sp.start_ms as f64 / 1000.0,
+                sp.end_ms as f64 / 1000.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    format!(
+        ",highpass=f=220:enable='{en}',lowpass=f=3600:enable='{en}',equalizer=f=900:t=q:w=1.1:g=-2.5:enable='{en}'"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1569,7 +1668,253 @@ mod tests {
             flip_horizontal: false,
             rotation: 0,
             cloud_ref: None,
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
         }
+    }
+
+    #[test]
+    fn flashback_and_seam_transition_filters_and_ffmpeg_render() {
+        use crate::editor_core::model::{
+            apply_cloud_flashback_and_transitions, CloudClipRef, CloudFlashbackPlan, FlashbackSpan,
+        };
+        let mut c0 = sampling_test_clip();
+        c0.clip_id = "c0".into();
+        c0.start_ms = 0;
+        c0.duration_ms = 2000;
+        c0.source_in_ms = 0;
+        c0.speed = 1.0;
+        c0.cloud_ref = Some(CloudClipRef {
+            episode_id: 1,
+            episode_number: 1,
+            draft_id: "d0".into(),
+            take_id: "t0".into(),
+            scene_position: 0,
+            position: 0,
+            ..Default::default()
+        });
+
+        let mut c1 = c0.clone();
+        c1.clip_id = "c1".into();
+        c1.start_ms = 2000;
+        c1.duration_ms = 3000;
+        c1.cloud_ref.as_mut().unwrap().draft_id = "d1".into();
+        c1.cloud_ref.as_mut().unwrap().scene_position = 1;
+
+        let mut c2 = c0.clone();
+        c2.clip_id = "c2".into();
+        c2.start_ms = 5000;
+        c2.duration_ms = 2000;
+        c2.cloud_ref.as_mut().unwrap().draft_id = "d2".into();
+        c2.cloud_ref.as_mut().unwrap().scene_position = 1;
+
+        let mut clips = vec![c0, c1, c2];
+        let plans = vec![
+            None,
+            Some(CloudFlashbackPlan {
+                mode: "full".into(),
+                spans: vec![[0.0, 1.0]],
+                starts_in_flashback: true,
+                ends_in_flashback: true,
+            }),
+            None,
+        ];
+        apply_cloud_flashback_and_transitions(&mut clips, &plans, &[2000, 3000, 2000]);
+        assert_eq!(clips[0].visual_effect, None);
+        assert_eq!(clips[1].visual_effect.as_deref(), Some("flashback"));
+        assert_eq!(clips[1].transition.as_deref(), Some("fadewhite"));
+        assert_eq!(clips[1].transition_duration_ms, Some(300));
+        assert_eq!(clips[2].transition.as_deref(), Some("fadewhite"));
+        assert_eq!(clips[2].transition_duration_ms, Some(200));
+
+        let f0 = build_seam_transition_filter(&clips, 0, 2.0);
+        assert!(f0.contains("fade=t=out:") && f0.contains("color=white"));
+        let f1_seam = build_seam_transition_filter(&clips, 1, 3.0);
+        assert!(f1_seam.contains("fade=t=in:st=0:") && f1_seam.contains("fade=t=out:"));
+        let f1_fb = build_flashback_video_filter(&clips[1]);
+        assert!(f1_fb.contains("eq=saturation=0.55") && f1_fb.contains("vignette=angle=PI/4"));
+        let f1_af = build_flashback_audio_filter(&clips[1]);
+        assert!(f1_af.contains("highpass=f=220") && f1_af.contains("lowpass=f=3600"));
+
+        let mut partial = clips[1].clone();
+        partial.flashback_spans = Some(vec![FlashbackSpan {
+            start_ms: 400,
+            end_ms: 1800,
+            flash_in_ms: 300,
+            flash_out_ms: 200,
+        }]);
+        let p_vf = build_flashback_video_filter(&partial);
+        assert!(p_vf.contains("enable='between(t,0.400,1.800)'"));
+        assert!(p_vf.contains("brightness='0.65*(1-(t-0.400)"));
+        assert!(p_vf.contains("brightness='0.60*((t-1.600)"));
+
+        if let Ok(tools) = super::super::ffmpeg::resolve_ffmpeg_tools() {
+            let vf = format!("format=yuv420p{f1_fb}{f1_seam},format=yuv420p");
+            let status = std::process::Command::new(&tools.ffmpeg_bin)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x2266cc:s=160x90:r=24:d=3",
+                    "-vf",
+                    &vf,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .status()
+                .expect("spawn ffmpeg");
+            assert!(status.success(), "ffmpeg flashback+fadewhite filter failed: {vf}");
+
+            let af = format!("aformat=sample_fmts=fltp:channel_layouts=stereo{f1_af}");
+            let a_status = std::process::Command::new(&tools.ffmpeg_bin)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=2",
+                    "-af",
+                    &af,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .status()
+                .expect("spawn ffmpeg audio");
+            assert!(a_status.success(), "ffmpeg flashback audio filter failed: {af}");
+
+            // Verify partial flashback audio filter with enable='between(...)' in real FFmpeg
+            let p_af = format!(
+                "aformat=sample_fmts=fltp:channel_layouts=stereo{}",
+                build_flashback_audio_filter(&partial)
+            );
+            let pa_status = std::process::Command::new(&tools.ffmpeg_bin)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=2",
+                    "-af",
+                    &p_af,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .status()
+                .expect("spawn ffmpeg partial audio");
+            assert!(pa_status.success(), "ffmpeg partial flashback audio filter failed: {p_af}");
+        }
+    }
+
+    #[test]
+    fn shift_spans_sync_seam_cropped_i0_and_gap_skip_transitions() {
+        use crate::editor_core::model::{
+            apply_cloud_flashback_and_transitions_with_prev, shift_flashback_spans,
+            CloudFlashbackPlan, FlashbackSpan,
+        };
+
+        // 1. Constant-speed shift_flashback_spans (left-extend, right-extend, left-trim, right-trim)
+        let mut base = sampling_test_clip();
+        base.start_ms = 0;
+        base.duration_ms = 4000;
+        base.source_in_ms = 1000;
+        base.speed = 1.0;
+        base.visual_effect = Some("flashback".into());
+        base.flashback_spans = Some(vec![FlashbackSpan {
+            start_ms: 1000,
+            end_ms: 3000,
+            flash_in_ms: 300,
+            flash_out_ms: 200,
+        }]);
+        let (ve_le, sp_le) = shift_flashback_spans(&base, -1000, 5000);
+        assert_eq!(ve_le.as_deref(), Some("flashback"));
+        assert_eq!(
+            sp_le.unwrap(),
+            vec![FlashbackSpan { start_ms: 2000, end_ms: 4000, flash_in_ms: 300, flash_out_ms: 200 }]
+        );
+        let (ve_re, sp_re) = shift_flashback_spans(&base, 0, 5500);
+        assert_eq!(ve_re.as_deref(), Some("flashback"));
+        assert_eq!(
+            sp_re.unwrap(),
+            vec![FlashbackSpan { start_ms: 1000, end_ms: 3000, flash_in_ms: 300, flash_out_ms: 200 }]
+        );
+        let (ve_lt, sp_lt) = shift_flashback_spans(&base, 1500, 2500);
+        assert_eq!(ve_lt.as_deref(), Some("flashback"));
+        assert_eq!(
+            sp_lt.unwrap(),
+            vec![FlashbackSpan { start_ms: 0, end_ms: 1500, flash_in_ms: 0, flash_out_ms: 200 }]
+        );
+        let (ve_rt, sp_rt) = shift_flashback_spans(&base, 0, 2000);
+        assert_eq!(ve_rt.as_deref(), Some("flashback"));
+        assert_eq!(
+            sp_rt.unwrap(),
+            vec![FlashbackSpan { start_ms: 1000, end_ms: 2000, flash_in_ms: 300, flash_out_ms: 0 }]
+        );
+
+        // 2. Cropped i==0 promoted to full flashback keeps flash_in_ms pulse
+        let mut head = base.clone();
+        head.source_in_ms = 1000;
+        head.duration_ms = 4000;
+        head.visual_effect = None;
+        head.flashback_spans = None;
+        let mut head_vec = vec![head];
+        let head_plan = vec![Some(CloudFlashbackPlan {
+            mode: "partial".into(),
+            spans: vec![[0.1, 0.9]],
+            starts_in_flashback: false,
+            ends_in_flashback: false,
+        })];
+        apply_cloud_flashback_and_transitions_with_prev(&mut head_vec, &head_plan, &[6000], None);
+        assert_eq!(head_vec[0].visual_effect.as_deref(), Some("flashback"));
+        assert_eq!(
+            head_vec[0].flashback_spans.as_ref().unwrap()[0].flash_in_ms,
+            300
+        );
+
+        // 3. Incremental sync seam: prev_tail ends in flashback -> first synced present clip gets fadewhite 200ms
+        let mut prev_tail = base.clone();
+        prev_tail.duration_ms = 3000;
+        prev_tail.flashback_spans = None;
+        let mut synced = base.clone();
+        synced.clip_id = "sync_1".into();
+        synced.start_ms = 3000;
+        synced.duration_ms = 3000;
+        synced.visual_effect = None;
+        synced.flashback_spans = None;
+        let mut synced_vec = vec![synced];
+        apply_cloud_flashback_and_transitions_with_prev(
+            &mut synced_vec,
+            &[None],
+            &[3000],
+            Some(&prev_tail),
+        );
+        assert_eq!(synced_vec[0].transition.as_deref(), Some("fadewhite"));
+        assert_eq!(synced_vec[0].transition_duration_ms, Some(200));
+
+        // 4. Seam transition filter skips fades across a non-zero gap
+        let mut g0 = base.clone();
+        g0.start_ms = 0;
+        g0.duration_ms = 2000;
+        let mut g1 = base.clone();
+        g1.clip_id = "g1".into();
+        g1.start_ms = 2500;
+        g1.duration_ms = 2000;
+        g1.transition = Some("fadewhite".into());
+        g1.transition_duration_ms = Some(300);
+        let gapped = vec![g0, g1];
+        assert_eq!(build_seam_transition_filter(&gapped, 0, 2.0), "");
+        assert_eq!(build_seam_transition_filter(&gapped, 1, 2.0), "");
     }
 
     #[test]
@@ -1842,6 +2187,7 @@ mod tests {
             end_ms: 1400,
             text: "测试对白精修".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         proj.audio_clips.push(AudioClip {
@@ -1939,6 +2285,7 @@ mod tests {
             end_ms: 1400,
             text: "测试影院人声母带".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         for (cid, tid, path, vol) in [
@@ -2062,7 +2409,7 @@ mod tests {
         );
         let base_luma = mean_top_right_luma(&clean_out);
 
-        // Case 2: Free commercial (watermark, no trace_id)
+        // Case 2: Free commercial (no visible watermark, no trace_id)
         let free_out = dir.path().join("case2_free.mp4");
         let free_basis = dir.path().join("case2_basis.mov");
         compose_with_policy(
@@ -2086,11 +2433,11 @@ mod tests {
         );
         let free_luma = mean_top_right_luma(&free_out);
         assert!(
-            free_luma > base_luma + 3.0,
-            "expected visible trial watermark on free export: free_luma={free_luma:.2} base_luma={base_luma:.2}"
+            (free_luma - base_luma).abs() < 1.5,
+            "expected NO visible trial watermark on free export: free_luma={free_luma:.2} base_luma={base_luma:.2}"
         );
 
-        // Case 3: Tainted render.mp4 (watermark + trace_id)
+        // Case 3: Tainted render.mp4 (no visible watermark, trace_id preserved)
         let taint_out = dir.path().join("case3_tainted.mp4");
         let taint_basis = dir.path().join("case3_basis.mov");
         let tid_render = "hm-tr-a1b2c3d4e5f60708";
@@ -2111,11 +2458,11 @@ mod tests {
         assert_eq!(probe_comment(&taint_out).as_deref(), Some(tid_render));
         let taint_luma = mean_top_right_luma(&taint_out);
         assert!(
-            taint_luma > base_luma + 3.0,
-            "expected visible trial watermark on tainted render.mp4: taint_luma={taint_luma:.2} base_luma={base_luma:.2}"
+            (taint_luma - base_luma).abs() < 1.5,
+            "expected NO visible trial watermark on tainted render.mp4: taint_luma={taint_luma:.2} base_luma={base_luma:.2}"
         );
 
-        // Case 4: Tainted post_finish Stage 5 (watermark + trace_id)
+        // Case 4: Tainted post_finish Stage 5 (no visible watermark, trace_id preserved)
         let pf_out = dir.path().join("case4_post_finish.mp4");
         let tid_pf = "hm-tr-8877665544332211";
         burn_text_layers_with_policy(
@@ -2134,8 +2481,8 @@ mod tests {
         assert_eq!(probe_comment(&pf_out).as_deref(), Some(tid_pf));
         let pf_luma = mean_top_right_luma(&pf_out);
         assert!(
-            pf_luma > base_luma + 3.0,
-            "expected visible trial watermark on post_finish burn: pf_luma={pf_luma:.2} base_luma={base_luma:.2}"
+            (pf_luma - base_luma).abs() < 1.5,
+            "expected NO visible trial watermark on post_finish burn: pf_luma={pf_luma:.2} base_luma={base_luma:.2}"
         );
         println!(
             "[E2E-PASS] luma base={base_luma:.2} free={free_luma:.2} taint_render={taint_luma:.2} taint_post_finish={pf_luma:.2}"

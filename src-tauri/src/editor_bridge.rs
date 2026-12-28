@@ -28,7 +28,10 @@ use crate::editor_core::model::{
     EditorError, MediaAsset, OverlayItem, ProjectFile, SubtitleCue,
 };
 use crate::editor_core::projects::{
-    delete_project, duplicate_project, list_projects, rename_project, ProjectSummary,
+    duplicate_project, list_projects, rename_project, ProjectSummary,
+};
+use crate::editor_core::storage::{
+    self, ProjectDeletePlan, StorageCleanupRequest, StorageOverview,
 };
 use crate::editor_core::rpc::{execute_on_loaded_project, project_work_dir};
 use crate::editor_core::scoring::{
@@ -225,6 +228,14 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
     server.set_wake_editor(Arc::new(move || {
         let _ = crate::show_local_editor(&wake_app);
     }));
+    let preview_audio: Arc<std::sync::Mutex<crate::editor_core::stems::PreviewAudio>> =
+        Default::default();
+    let cleanup_audio = Arc::clone(&preview_audio);
+    server.set_before_cache_cleanup(Arc::new(move || {
+        if let Ok(mut guard) = cleanup_audio.lock() {
+            guard.clear();
+        }
+    }));
     let auth = cloud::current_cloud_auth_status_local();
     let site_origin = resolve_bridge_site_origin(&auth);
     server.update_bridge_identity(auth.user.as_ref().map(|u| u.id), site_origin.clone());
@@ -249,7 +260,7 @@ pub fn init_editor_server(app: &AppHandle) -> Result<EditorBridgeState, EditorEr
             }
         });
     }
-    Ok(EditorBridgeState { server, preview_audio: Default::default(), export_watch: Default::default() })
+    Ok(EditorBridgeState { server, preview_audio, export_watch: Default::default() })
 }
 
 /// 通知剪辑窗口本机联动开关与端口最新状态，使界面指示灯和开关实时同步。
@@ -265,13 +276,26 @@ pub fn emit_bridge_state_event(app: &AppHandle, server: &LocalServerHandle) {
     );
 }
 
-/// 异步租约刷新完成后尝试自动启用/恢复本机联动，并同步 `local-engine.json` 与剪辑窗口状态。
+pub fn should_revoke_active_bridge(logged_in: bool, has_local_bridge_feature: bool) -> bool {
+    !logged_in || !has_local_bridge_feature
+}
+
+/// 异步租约刷新完成后尝试自动启用/恢复本机联动，若已开启但权益被撤销或已登出则主动关闭，
+/// 并同步 `local-engine.json` 与剪辑窗口状态。
 pub fn sync_bridge_after_lease_refresh(app: &AppHandle) {
     let Some(bridge) = app.try_state::<EditorBridgeState>() else {
         return;
     };
     let auth = cloud::current_cloud_auth_status_local();
     let site_origin = resolve_bridge_site_origin(&auth);
+    if cfg!(feature = "commercial-gui") && bridge.server.is_bridge_enabled() {
+        let has_feature =
+            crate::editor_core::entitlement::require_commercial_feature("local_agent_bridge")
+                .is_ok();
+        if should_revoke_active_bridge(auth.logged_in, has_feature) {
+            bridge.server.disable_bridge();
+        }
+    }
     if auth.logged_in && !bridge.server.is_bridge_enabled() {
         let _ = try_restore_persisted_bridge(&bridge.server, &auth);
     }
@@ -925,7 +949,7 @@ pub async fn editor_analyze_script(
     let server = Arc::clone(&state.server);
     tauri::async_runtime::spawn_blocking(move || {
         crate::editor_core::script_analysis::analyze_active(
-            &server, &project_id, expected_revision, &source_name, &script_text,
+            &server, &project_id, expected_revision, &source_name, &script_text, None, false,
         ).map_err(map_editor_err)
     }).await.map_err(|_| "本机剧本分析中断，请重试".to_owned())?
 }
@@ -2218,14 +2242,54 @@ pub async fn editor_duplicate_project(
     .map_err(|e| format!("复制工程副本线程异常: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteProjectResponse {
+    pub projects: Vec<ProjectSummary>,
+    pub freed_project_bytes: u64,
+    pub freed_cloud_cache_bytes: u64,
+    pub deleted_cloud_cache_files: usize,
+    pub total_freed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClearProjectCacheResponse {
+    pub projects: Vec<ProjectSummary>,
+    pub freed_bytes: u64,
+    pub removed_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageCleanupResponse {
+    pub projects: Vec<ProjectSummary>,
+    pub freed_bytes: u64,
+    pub removed_entries: usize,
+    pub overview: StorageOverview,
+}
+
+#[tauri::command]
+pub async fn editor_inspect_project_delete(
+    window: WebviewWindow,
+    project_path: String,
+) -> Result<ProjectDeletePlan, String> {
+    require_editor_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        storage::inspect_project_delete(Path::new(project_path.trim())).map_err(map_editor_err)
+    })
+    .await
+    .map_err(|e| format!("检查删除信息线程异常: {e}"))?
+}
+
 #[tauri::command]
 pub async fn editor_delete_project(
     window: WebviewWindow,
     state: State<'_, EditorBridgeState>,
     project_path: String,
-) -> Result<Vec<ProjectSummary>, String> {
+    delete_cloud_cache: Option<bool>,
+) -> Result<DeleteProjectResponse, String> {
     require_editor_window(&window)?;
     let server = Arc::clone(&state.server);
+    let preview_audio = Arc::clone(&state.preview_audio);
+    let purge_cloud = delete_cloud_cache.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let target_path = PathBuf::from(project_path.trim());
         let (active_path, _) = server.snapshot();
@@ -2234,16 +2298,100 @@ pub async fn editor_delete_project(
             let c_tgt = fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
             c_act == c_tgt
         });
-        delete_project(&target_path).map_err(map_editor_err)?;
+        if matches_active {
+            if let Ok(mut guard) = preview_audio.lock() {
+                guard.clear();
+            }
+        }
+        let outcome = storage::delete_project_with_options(&target_path, purge_cloud)
+            .map_err(map_editor_err)?;
         if matches_active {
             server.clear_active_project();
         } else {
             server.notify_change();
         }
-        Ok(list_projects())
+        Ok(DeleteProjectResponse {
+            projects: list_projects(),
+            freed_project_bytes: outcome.freed_project_bytes,
+            freed_cloud_cache_bytes: outcome.freed_cloud_cache_bytes,
+            deleted_cloud_cache_files: outcome.deleted_cloud_cache_files,
+            total_freed_bytes: outcome.total_freed_bytes,
+        })
     })
     .await
     .map_err(|e| format!("删除工程线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_clear_project_cache(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    project_path: String,
+) -> Result<ClearProjectCacheResponse, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    let preview_audio = Arc::clone(&state.preview_audio);
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_path = PathBuf::from(project_path.trim());
+        let (active_path, _) = server.snapshot();
+        let matches_active = active_path.as_ref().is_some_and(|ap| {
+            let c_act = fs::canonicalize(ap).unwrap_or_else(|_| ap.clone());
+            let c_tgt = fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+            c_act == c_tgt
+        });
+        if matches_active {
+            if let Ok(mut guard) = preview_audio.lock() {
+                guard.clear();
+            }
+        }
+        let outcome = storage::clear_project_cache(&target_path).map_err(map_editor_err)?;
+        server.notify_change();
+        Ok(ClearProjectCacheResponse {
+            projects: list_projects(),
+            freed_bytes: outcome.freed_bytes,
+            removed_entries: outcome.removed_entries,
+        })
+    })
+    .await
+    .map_err(|e| format!("清理工程缓存线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_storage_overview(window: WebviewWindow) -> Result<StorageOverview, String> {
+    require_editor_window(&window)?;
+    tauri::async_runtime::spawn_blocking(|| {
+        storage::inspect_storage_overview().map_err(map_editor_err)
+    })
+    .await
+    .map_err(|e| format!("扫描本地存储线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn editor_cleanup_storage(
+    window: WebviewWindow,
+    state: State<'_, EditorBridgeState>,
+    request: StorageCleanupRequest,
+) -> Result<StorageCleanupResponse, String> {
+    require_editor_window(&window)?;
+    let server = Arc::clone(&state.server);
+    let preview_audio = Arc::clone(&state.preview_audio);
+    tauri::async_runtime::spawn_blocking(move || {
+        if request.clear_project_caches {
+            if let Ok(mut guard) = preview_audio.lock() {
+                guard.clear();
+            }
+        }
+        let outcome = storage::cleanup_storage(&request).map_err(map_editor_err)?;
+        server.notify_change();
+        Ok(StorageCleanupResponse {
+            projects: list_projects(),
+            freed_bytes: outcome.freed_bytes,
+            removed_entries: outcome.removed_entries,
+            overview: outcome.overview,
+        })
+    })
+    .await
+    .map_err(|e| format!("清理本地存储线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3034,5 +3182,8 @@ mod tests {
             updated_at: "2026-12-27T00:00:00Z".into(),
         };
         assert!(!is_bridge_auto_enable_allowed_with(Some(&opted_out)));
+        assert!(!should_revoke_active_bridge(true, true));
+        assert!(should_revoke_active_bridge(true, false));
+        assert!(should_revoke_active_bridge(false, true));
     }
 }

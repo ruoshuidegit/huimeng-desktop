@@ -749,6 +749,8 @@ pub struct TakeBoardItem {
     pub selection: Option<TakeBoardSelection>,
     #[serde(default, deserialize_with = "null_default")]
     pub candidates: Vec<TakeBoardCandidate>,
+    #[serde(default)]
+    pub flashback_plan: Option<super::model::CloudFlashbackPlan>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -801,7 +803,7 @@ impl TakeBoardCandidate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlannedCloudClip {
     pub episode_id: i64,
     pub episode_number: i64,
@@ -816,6 +818,7 @@ pub struct PlannedCloudClip {
     pub selection_start_ms: Option<u64>,
     pub selection_end_ms: Option<u64>,
     pub from_selection: bool,
+    pub flashback_plan: Option<super::model::CloudFlashbackPlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -829,7 +832,7 @@ pub struct SkippedCloudClip {
     pub reason: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedBoardEntry {
     Clip(PlannedCloudClip),
     Skipped(SkippedCloudClip),
@@ -2568,6 +2571,7 @@ pub fn resolve_board_clips(
                     selection_start_ms: sel_start,
                     selection_end_ms: sel_end,
                     from_selection,
+                    flashback_plan: item.flashback_plan.clone(),
                 }));
                 continue;
             }
@@ -2969,7 +2973,9 @@ fn build_markers_and_clip_inputs(
                         scene_position: clip.scene_position,
                         position: clip.position,
                         sha256: clip.sha256.clone(),
+                        ..Default::default()
                     },
+                    flashback_plan: clip.flashback_plan.clone(),
                 });
                 cursor_ms = cursor_ms.saturating_add(effective_dur);
             }
@@ -3384,6 +3390,396 @@ fn score_plan_from_analysis_cues(raw_cues: &Value) -> Option<super::model::Score
 struct CharacterIntroLedgerResponse {
     #[serde(default)]
     introduced_character_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CloudEditingCharacterItem {
+    #[serde(default)]
+    pub character_id: Option<i64>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub identity: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub badge: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub visual_clue: String,
+    #[serde(default)]
+    pub portrait_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CloudEditingDraftItem {
+    #[serde(default, deserialize_with = "null_default")]
+    pub draft_id: String,
+    #[serde(default)]
+    pub scene_title: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub time_of_day: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub characters: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub speakers: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub shot_framings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct EpisodeEditingContextResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub characters: Vec<CloudEditingCharacterItem>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub drafts: Vec<CloudEditingDraftItem>,
+    #[serde(default)]
+    pub project_style: Option<Value>,
+    #[serde(default)]
+    pub script_analysis: Option<super::script_analysis::CloudEpisodeScriptAnalysis>,
+}
+
+fn norm_char_name_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn stable_portrait_cache_key(trimmed: &str) -> String {
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, q),
+        None => return without_frag.to_string(),
+    };
+    let mut kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let k = pair.split('=').next().unwrap_or(pair).to_ascii_lowercase();
+            !matches!(
+                k.as_str(),
+                "token"
+                    | "sig"
+                    | "signature"
+                    | "exp"
+                    | "expires"
+                    | "x-amz-signature"
+                    | "x-amz-date"
+                    | "x-amz-credential"
+                    | "x-amz-expires"
+                    | "x-amz-security-token"
+            )
+        })
+        .collect();
+    kept.sort_unstable();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+fn download_portrait_to_cache_sync(
+    auth: &ResolvedHuimengAuth,
+    cache_root: &Path,
+    project_id: i64,
+    raw_url: &str,
+    proxy_url: Option<&Url>,
+) -> Option<PathBuf> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cache_key = stable_portrait_cache_key(trimmed);
+    let digest = hex::encode(Sha256::digest(cache_key.as_bytes()));
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let ext = Path::new(path_part)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+        .unwrap_or_else(|| "jpg".to_string());
+    let dest = cache_root
+        .join(format!("project-{project_id}"))
+        .join("portraits")
+        .join(format!("char-{}.{}", &digest[..16], ext));
+    if fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Some(dest);
+    }
+    huimeng_download_to_file_sync(
+        auth,
+        trimmed,
+        &dest,
+        Some(8 * 1024 * 1024),
+        25,
+        proxy_url,
+    )
+    .ok()
+    .filter(|&bytes| bytes > 0)
+    .map(|_| dest)
+}
+
+pub(crate) fn apply_editing_context_to_project(
+    project: &mut ProjectFile,
+    ctx: &EpisodeEditingContextResponse,
+    portrait_paths: &HashMap<String, String>,
+) -> bool {
+    let mut changed = false;
+    if !ctx.drafts.is_empty() {
+        let by_draft: HashMap<&str, &CloudEditingDraftItem> = ctx
+            .drafts
+            .iter()
+            .filter(|d| !d.draft_id.trim().is_empty())
+            .map(|d| (d.draft_id.trim(), d))
+            .collect();
+        if let Some(vt) = project.primary_video_track_mut() {
+            for clip in &mut vt.clips {
+                let Some(ref mut cr) = clip.cloud_ref else { continue };
+                let Some(info) = by_draft.get(cr.draft_id.trim()) else { continue };
+                if !info.characters.is_empty() && cr.characters != info.characters {
+                    cr.characters = info.characters.clone();
+                    changed = true;
+                }
+                if !info.speakers.is_empty() && cr.speakers != info.speakers {
+                    cr.speakers = info.speakers.clone();
+                    changed = true;
+                }
+                if info.scene_title.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && cr.scene_title != info.scene_title
+                {
+                    cr.scene_title = info.scene_title.clone();
+                    changed = true;
+                }
+                if info.location.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && cr.scene_location != info.location
+                {
+                    cr.scene_location = info.location.clone();
+                    changed = true;
+                }
+                if info.time_of_day.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && cr.scene_time_of_day != info.time_of_day
+                {
+                    cr.scene_time_of_day = info.time_of_day.clone();
+                    changed = true;
+                }
+                if !info.shot_framings.is_empty() && cr.shot_framings != info.shot_framings {
+                    cr.shot_framings = info.shot_framings.clone();
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !ctx.characters.is_empty() {
+        let mut seen: HashSet<String> = project
+            .cloud_characters
+            .iter()
+            .map(|c| norm_char_name_key(&c.name))
+            .collect();
+        for ch in ctx.characters.iter().take(24) {
+            let name = ch.name.trim();
+            let k = norm_char_name_key(name);
+            if name.is_empty() || k.is_empty() {
+                continue;
+            }
+            let portrait_path = portrait_paths.get(&k).cloned();
+            if let Some(existing) = project
+                .cloud_characters
+                .iter_mut()
+                .find(|c| norm_char_name_key(&c.name) == k)
+            {
+                if existing.portrait_path.is_none() && portrait_path.is_some() {
+                    existing.portrait_path = portrait_path;
+                    changed = true;
+                }
+                if existing.visual_clue.is_empty() && !ch.visual_clue.trim().is_empty() {
+                    existing.visual_clue = ch.visual_clue.trim().to_string();
+                    changed = true;
+                }
+                continue;
+            }
+            if seen.insert(k) {
+                project.cloud_characters.push(super::model::CloudCharacterRef {
+                    character_id: ch.character_id,
+                    name: name.to_string(),
+                    role: ch.role.trim().to_string(),
+                    identity: ch.identity.trim().to_string(),
+                    badge: ch.badge.trim().to_string(),
+                    visual_clue: ch.visual_clue.trim().to_string(),
+                    portrait_path,
+                });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+async fn fetch_editing_context_at(
+    session_path: &Path,
+    cache_root: &Path,
+    project_id: i64,
+    episode_ids: &[i64],
+    proxy_url: Option<&Url>,
+) -> Option<(EpisodeEditingContextResponse, HashMap<String, String>)> {
+    let mut merged = EpisodeEditingContextResponse::default();
+    let mut seen_chars: HashSet<String> = HashSet::new();
+    for &ep_id in episode_ids {
+        if ep_id <= 0 {
+            continue;
+        }
+        let path = format!("/api/v1/drama/episodes/{ep_id}/editing-context");
+        let Ok((_, resp)) =
+            authed_get_json_at::<EpisodeEditingContextResponse>(session_path, &path, proxy_url)
+                .await
+        else {
+            continue;
+        };
+        merged.drafts.extend(resp.drafts);
+        if merged.project_style.is_none() && resp.project_style.is_some() {
+            merged.project_style = resp.project_style;
+        }
+        if episode_ids.len() == 1 && merged.script_analysis.is_none() && resp.script_analysis.is_some() {
+            merged.script_analysis = resp.script_analysis;
+        }
+        for ch in resp.characters {
+            let k = norm_char_name_key(&ch.name);
+            if !k.is_empty() && seen_chars.insert(k) {
+                merged.characters.push(ch);
+            }
+        }
+    }
+    if merged.drafts.is_empty() && merged.characters.is_empty() {
+        return None;
+    }
+    let to_download: Vec<(String, String)> = merged
+        .characters
+        .iter()
+        .take(16)
+        .filter_map(|ch| {
+            let url = ch.portrait_url.as_deref()?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let k = norm_char_name_key(&ch.name);
+            (!k.is_empty()).then(|| (k, url.to_string()))
+        })
+        .collect();
+    let portrait_paths = if to_download.is_empty() {
+        HashMap::new()
+    } else {
+        let sess = session_path.to_path_buf();
+        let cache = cache_root.to_path_buf();
+        let proxy_owned = proxy_url.cloned();
+        tokio::task::spawn_blocking(move || {
+            let auth = resolve_huimeng_auth_in(Some(&sess), None, None, None);
+            if !auth.is_authenticated() {
+                return HashMap::new();
+            }
+            let mut map = HashMap::new();
+            for (k, url) in to_download {
+                if let Some(dest) =
+                    download_portrait_to_cache_sync(&auth, &cache, project_id, &url, proxy_owned.as_ref())
+                {
+                    map.insert(k, dunce::simplified(&dest).display().to_string());
+                }
+            }
+            map
+        })
+        .await
+        .unwrap_or_default()
+    };
+    Some((merged, portrait_paths))
+}
+
+async fn fetch_and_apply_editing_context_at(
+    session_path: &Path,
+    cache_root: &Path,
+    project_id: i64,
+    episode_ids: &[i64],
+    project: &mut ProjectFile,
+    proxy_url: Option<&Url>,
+) -> Option<(Option<super::script_analysis::CloudEpisodeScriptAnalysis>, Option<Value>)> {
+    let (merged, portrait_paths) =
+        fetch_editing_context_at(session_path, cache_root, project_id, episode_ids, proxy_url).await?;
+    let _ = apply_editing_context_to_project(project, &merged, &portrait_paths);
+    Some((merged.script_analysis, merged.project_style))
+}
+
+/// 同步按需补齐已拉取云工程的编辑上下文（角色定妆参考图 + 分镜出场人物/地点元数据）。
+/// 仅在本地缓存目录下载参考图，失败静默跳过，绝不阻断精剪主流程。
+pub(crate) fn hydrate_editing_context_sync(project: &mut ProjectFile) -> bool {
+    let Some(binding) = project.cloud_binding.clone() else {
+        return false;
+    };
+    let has_clip_meta = project.primary_video_track().is_some_and(|vt| {
+        vt.clips.iter().any(|c| {
+            c.cloud_ref.as_ref().is_some_and(|r| {
+                !r.characters.is_empty() || r.scene_location.as_deref().is_some_and(|s| !s.is_empty())
+            })
+        })
+    });
+    if !project.cloud_characters.is_empty() && has_clip_meta {
+        return false;
+    }
+    let mut auth = resolve_huimeng_auth();
+    if !auth.is_authenticated() {
+        return false;
+    }
+    if !binding.base_url.trim().is_empty() && is_same_origin(&auth.base_url, &binding.base_url) {
+        auth.base_url = binding.base_url.clone();
+    }
+    let prefix = match auth.kind {
+        HuimengAuthKind::AccountSession { .. } => "/api/v1/drama",
+        HuimengAuthKind::CliApiKey => "/api/v1/open/drama",
+        HuimengAuthKind::None => return false,
+    };
+    let ep_ids = super::subtitles::collect_episode_ids(project);
+    if ep_ids.is_empty() {
+        return false;
+    }
+    let mut merged = EpisodeEditingContextResponse::default();
+    let mut seen_chars: HashSet<String> = HashSet::new();
+    for ep_id in ep_ids {
+        let path = format!("{prefix}/episodes/{ep_id}/editing-context");
+        let Ok(resp) = huimeng_json_request_sync(&auth, "GET", &path, None, 20, None) else {
+            continue;
+        };
+        if resp.status != 200 {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<EpisodeEditingContextResponse>(&resp.body) else {
+            continue;
+        };
+        merged.drafts.extend(parsed.drafts);
+        for ch in parsed.characters {
+            let k = norm_char_name_key(&ch.name);
+            if !k.is_empty() && seen_chars.insert(k) {
+                merged.characters.push(ch);
+            }
+        }
+    }
+    if merged.drafts.is_empty() && merged.characters.is_empty() {
+        return false;
+    }
+    let mut portrait_paths = HashMap::new();
+    if let Ok(root) = editor_data_root() {
+        let cache_root = root.join("cloud-cache");
+        for ch in merged.characters.iter().take(16) {
+            if let Some(url) = ch.portrait_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let k = norm_char_name_key(&ch.name);
+                if !k.is_empty() {
+                    if let Some(dest) =
+                        download_portrait_to_cache_sync(&auth, &cache_root, binding.project_id, url, None)
+                    {
+                        portrait_paths.insert(k, dunce::simplified(&dest).display().to_string());
+                    }
+                }
+            }
+        }
+    }
+    apply_editing_context_to_project(project, &merged, &portrait_paths)
 }
 
 async fn fetch_project_introduced_characters_at(
@@ -3970,6 +4366,17 @@ async fn cloud_pull_episodes_at(
             if !prior_introduced.is_empty() {
                 super::cast_intro::set_introduced_characters(&mut project, prior_introduced);
             }
+            let merged_ep_ids: Vec<i64> = included_episodes.iter().map(|e| e.id).collect();
+            let pre_script_meta = fetch_and_apply_editing_context_at(
+                session_path,
+                cache_root,
+                req.project_id,
+                &merged_ep_ids,
+                &mut project,
+                proxy_url,
+            )
+            .await;
+            super::script_context::infer_flashback_effects_from_script_context(&mut project);
             let mut merged_sub_bundle = super::subtitles::DraftCueBundle::default();
             for ep in &included_episodes {
                 let b = fetch_episode_subtitle_bundle_at(session_path, ep.id, proxy_url).await;
@@ -3993,6 +4400,24 @@ async fn cloud_pull_episodes_at(
                 })
                 .await
                 .map_err(|e| EditorError::io_error(format!("生成云端台词字幕异常: {e}")))?;
+            }
+            if included_episodes.len() == 1 && project.script_context.is_none() {
+                if let Some((Some(sa), ps)) = pre_script_meta {
+                    if sa.status == "ready" {
+                        if let Ok(ctx) = super::script_analysis::from_precomputed_cloud(
+                            &project,
+                            &sa,
+                            ps.as_ref(),
+                        ) {
+                            let pack = ctx.recommended_pack.clone();
+                            let _ = super::script_context::apply_initial(
+                                &mut project,
+                                ctx,
+                                Some(&pack),
+                            );
+                        }
+                    }
+                }
             }
             let total_dur = project.total_duration_ms();
             let mut merged_cues: Vec<super::model::ScoreCue> = Vec::new();
@@ -4292,6 +4717,16 @@ async fn cloud_pull_episodes_at(
                 if !prior_introduced.is_empty() {
                     super::cast_intro::set_introduced_characters(&mut project, prior_introduced);
                 }
+                let pre_script_meta = fetch_and_apply_editing_context_at(
+                    session_path,
+                    cache_root,
+                    req.project_id,
+                    &[ep.id],
+                    &mut project,
+                    proxy_url,
+                )
+                .await;
+                super::script_context::infer_flashback_effects_from_script_context(&mut project);
                 let ep_sub_bundle = fetch_episode_subtitle_bundle_at(session_path, ep.id, proxy_url).await;
                 if !ep_sub_bundle.is_empty() {
                     let tools_sub = Arc::clone(&tools);
@@ -4311,6 +4746,24 @@ async fn cloud_pull_episodes_at(
                     })
                     .await
                     .map_err(|e| EditorError::io_error(format!("生成云端台词字幕异常: {e}")))?;
+                }
+                if project.script_context.is_none() {
+                    if let Some((Some(sa), ps)) = pre_script_meta {
+                        if sa.status == "ready" {
+                            if let Ok(ctx) = super::script_analysis::from_precomputed_cloud(
+                                &project,
+                                &sa,
+                                ps.as_ref(),
+                            ) {
+                                let pack = ctx.recommended_pack.clone();
+                                let _ = super::script_context::apply_initial(
+                                    &mut project,
+                                    ctx,
+                                    Some(&pack),
+                                );
+                            }
+                        }
+                    }
                 }
                 let mut comp_sync =
                     fetch_episode_composition_score_at(session_path, req.project_id, ep.id, proxy_url)
@@ -4419,6 +4872,10 @@ async fn cloud_pull_episodes_at(
                 .score_plan
                 .as_ref()
                 .map_or(0, |sp| sp.cues.len());
+            let script_context_applied = opened_project
+                .script_context
+                .as_ref()
+                .is_some_and(|c| c.is_codex());
             Ok(CloudPullOutcome {
                 opened_project_path,
                 opened_project,
@@ -4428,6 +4885,7 @@ async fn cloud_pull_episodes_at(
                     "clip_count": total_clips,
                     "project_count": created_projects.len(),
                     "score_cue_count": score_cue_count,
+                    "script_context_applied": script_context_applied,
                 }),
                 created_projects,
                 skipped_episodes,
@@ -4947,12 +5405,17 @@ async fn cloud_sync_project_episodes_inner(
                 .map(|m| m.media_id.clone())
                 .collect();
             let mut next_clips: Vec<TrackClip> = Vec::with_capacity(inputs.len());
+            let mut plans: Vec<Option<super::model::CloudFlashbackPlan>> =
+                Vec::with_capacity(inputs.len());
+            let mut asset_durations: Vec<u64> = Vec::with_capacity(inputs.len());
             for item in inputs {
                 let (source_in_ms, dur) = resolve_clip_trim_window(
                     item.asset.duration_ms,
                     item.selection_start_ms,
                     item.selection_end_ms,
                 );
+                asset_durations.push(item.asset.duration_ms);
+                plans.push(item.flashback_plan);
                 let clip_id = stable_uuid(
                     &project.project_id,
                     &format!(
@@ -4976,12 +5439,25 @@ async fn cloud_sync_project_episodes_inner(
                     flip_horizontal: false,
                     rotation: 0,
                     cloud_ref: Some(item.cloud_ref),
+                    transition: None,
+                    transition_duration_ms: None,
+                    visual_effect: None,
+                    flashback_spans: None,
                 });
                 cursor = cursor.saturating_add(dur);
                 if seen_media.insert(item.asset.media_id.clone()) {
                     project.source_media.push(item.asset);
                 }
             }
+            let prev_tail = project
+                .primary_video_track()
+                .and_then(|vt| vt.clips.last().cloned());
+            super::model::apply_cloud_flashback_and_transitions_with_prev(
+                &mut next_clips,
+                &plans,
+                &asset_durations,
+                prev_tail.as_ref(),
+            );
             added_clips = next_clips.len();
             if let Some(vt) = project.primary_video_track_mut() {
                 vt.clips.extend(next_clips);
@@ -5167,6 +5643,23 @@ async fn cloud_sync_project_episodes_inner(
                 project.project_score = Some(ps);
                 updated_project_score = true;
             }
+        }
+    }
+
+    let sync_ep_ids: Vec<i64> = target_pairs.iter().map(|(id, _)| *id).collect();
+    if let Some((ctx, portraits)) = fetch_editing_context_at(
+        session_path,
+        cache_root,
+        binding.project_id,
+        &sync_ep_ids,
+        proxy_url,
+    )
+    .await
+    {
+        let mut probe = project.clone();
+        if apply_editing_context_to_project(&mut probe, &ctx, &portraits) {
+            ensure_snapshot(&mut project, &mut snapshot_taken);
+            apply_editing_context_to_project(&mut project, &ctx, &portraits);
         }
     }
 
@@ -5629,6 +6122,7 @@ mod tests {
             selection_start_ms: None,
             selection_end_ms: None,
             from_selection: true,
+            flashback_plan: None,
         };
         let cancel = AtomicBool::new(false);
         let res = download_clip_to_cache(&base_url, tmp.path(), 5, &expired_clip, None, &cancel, |_| {})
@@ -5749,6 +6243,7 @@ mod tests {
                 selection_start_ms: None,
                 selection_end_ms: None,
                 from_selection: true,
+                flashback_plan: None,
             })],
             clip_count: 1,
             skipped_count: 0,
@@ -5846,6 +6341,7 @@ mod tests {
             selection_start_ms: None,
             selection_end_ms: None,
             from_selection: true,
+            flashback_plan: None,
         };
         let prod = cache_path_for_clip(root, "https://tapxflow.com", 10, &clip);
         let local = cache_path_for_clip(root, "http://localhost:5011", 10, &clip);
@@ -5901,6 +6397,7 @@ mod tests {
                 selection_start_ms: None,
                 selection_end_ms: None,
                 from_selection: true,
+                flashback_plan: None,
             })
         };
         let initial = ResolvedEpisodeBoard {
@@ -5948,6 +6445,7 @@ mod tests {
             selection_start_ms: Some(4980),
             selection_end_ms: Some(5100),
             from_selection: true,
+            flashback_plan: None,
         };
         let skip = SkippedCloudClip {
             episode_id: 1,
@@ -6835,7 +7333,9 @@ mod tests {
                     scene_position: 1,
                     position: 1,
                     sha256: Some(mp4_sha),
+                    ..Default::default()
                 },
+                flashback_plan: None,
             }],
             vec![],
             binding,
@@ -7312,6 +7812,7 @@ mod tests {
             scene_position: 1,
             position: 1,
             sha256: None,
+            ..Default::default()
         });
         let local_id = proj.tracks[0].clips[0].clip_id.clone();
         let mut refs = HashMap::new();
@@ -7458,6 +7959,7 @@ mod tests {
             scene_position: 1,
             position: 1,
             sha256: None,
+            ..Default::default()
         });
         let local_id = proj.tracks[0].clips[0].clip_id.clone();
         let remapped = remap_time_jumps_to_local(
@@ -7468,5 +7970,14 @@ mod tests {
         );
         assert_eq!(remapped.len(), 1);
         assert_eq!(remapped[0].after_clip_id, local_id);
+    }
+
+    #[test]
+    fn stable_portrait_cache_key_strips_rotating_tokens_and_preserves_width() {
+        let a = "https://example.com/api/v1/drama/projects/270/media/99/content?token=aaa.sig1&width=320#v1";
+        let b = "https://example.com/api/v1/drama/projects/270/media/99/content?width=320&token=bbb.sig2";
+        let c = "https://example.com/api/v1/drama/projects/270/media/99/content?token=bbb.sig2&width=640";
+        assert_eq!(stable_portrait_cache_key(a), stable_portrait_cache_key(b));
+        assert_ne!(stable_portrait_cache_key(a), stable_portrait_cache_key(c));
     }
 }

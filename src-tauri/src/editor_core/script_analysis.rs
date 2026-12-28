@@ -14,8 +14,24 @@ const MAX_CHARS: usize = 50_000;
 const MAX_LINES: usize = 4_000;
 static ANALYZING: Mutex<()> = Mutex::new(());
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct CloudEpisodeScriptAnalysis {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub source_name: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub input_fingerprint: Option<String>,
+    #[serde(default)]
+    pub analysis: Option<Value>,
+    #[serde(default)]
+    pub scene_positions_bp: Vec<u64>,
+    #[serde(default)]
+    pub scene_dialogue_keys: Vec<Vec<String>>,
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Profile {
     era: String,
     genre: String,
@@ -25,7 +41,6 @@ struct Profile {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Answer {
     project_profile: Profile,
     synopsis: String,
@@ -38,11 +53,14 @@ struct Answer {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Scene {
     start_line: usize,
     title: String,
     mood: String,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    time_of_day: Option<String>,
     direction: SceneDirection,
 }
 
@@ -76,7 +94,7 @@ fn schema() -> Value {
         "silence_reason":text
     }));
     let scene = object(
-        json!({"start_line":{"type":"integer"}, "title":text, "mood":text, "direction":direction}),
+        json!({"start_line":{"type":"integer"}, "title":text, "mood":text, "location":text, "time_of_day":text, "direction":direction}),
     );
     let profile = object(json!({"genre":text,"era":text,"style":text,"tone":text,"palette":text}));
     object(json!({
@@ -168,12 +186,323 @@ fn cue_index(p: &ProjectFile) -> HashMap<String, Option<(String, u64)>> {
     cues
 }
 
+/// 从剧本分场行提取地点与时辰/内外景，支持：
+/// - `第1场 太官署后堂 日 内`
+/// - `1-2 秦地官道旁 晨 外`
+/// - `场景二：御书房（夜/内）`
+pub(crate) fn parse_slugline_location_time(raw_line: &str) -> (Option<String>, Option<String>) {
+    let mut line = raw_line.trim();
+    if line.is_empty() {
+        return (None, None);
+    }
+    // 去掉外层【】或 # 前缀
+    line = line.trim_start_matches(['#', ' ', '\t']);
+    if let Some(rest) = line.strip_prefix('【') {
+        if let Some(close) = rest.find('】') {
+            let head = &rest[..close];
+            let tail = rest[close + '】'.len_utf8()..].trim();
+            if head.contains('场') || head.contains('幕') || head.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.') {
+                line = tail;
+            }
+        }
+    }
+    // 去掉「第N场」「场景N」「1-2」前缀
+    fn strip_prefix_scene(s: &str) -> &str {
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix('第') {
+            if let Some(idx) = rest.find('场') {
+                let num = rest[..idx].trim();
+                if !num.is_empty() && num.chars().count() <= 6 {
+                    return rest[idx + '场'.len_utf8()..]
+                        .trim_start_matches([' ', '\t', '：', ':', '·', '-', '—', '、', '.']);
+                }
+            }
+        }
+        if let Some(rest) = s.strip_prefix("场景") {
+            let trimmed = rest.trim_start_matches(|c: char| {
+                c.is_ascii_digit()
+                    || matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '零' | ' ' | '：' | ':' | '·' | '-' | '—' | '、')
+            });
+            if trimmed.len() < rest.len() {
+                return trimmed.trim();
+            }
+        }
+        // `1-2 地点` 或 `1. 地点`
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < bytes.len() && matches!(bytes[i], b'-' | b'.' | b'_') {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let tail = &s[j..];
+            if tail.starts_with([' ', '\t', '：', ':', '、', '·']) {
+                return tail.trim_start_matches([' ', '\t', '：', ':', '、', '·']);
+            }
+        }
+        s
+    }
+    let body = strip_prefix_scene(line).trim();
+    if body.is_empty() || body.contains('：') || body.contains(':') {
+        return (None, None);
+    }
+
+    let is_time_tok = |t: &str| {
+        matches!(
+            t,
+            "日" | "夜" | "晨" | "清晨" | "黎明" | "拂晓" | "早" | "上午" | "午" | "正午"
+                | "下午" | "傍晚" | "黄昏" | "暮" | "深夜" | "午夜" | "夜间" | "白天" | "次日" | "翌日"
+        )
+    };
+    let is_inout_tok = |t: &str| matches!(t, "内" | "外" | "内景" | "外景" | "内外");
+
+    // 情况 1：尾部括号 `御书房（夜/内）`
+    let mut loc_part = body.to_string();
+    let mut time_parts: Vec<String> = Vec::new();
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        if loc_part.ends_with(close) {
+            if let Some(pos) = loc_part.rfind(open) {
+                let inner = loc_part[pos + open.len_utf8()..loc_part.len() - close.len_utf8()].trim();
+                let toks: Vec<&str> = inner
+                    .split(|c: char| c.is_whitespace() || matches!(c, '/' | '·' | '、' | ',' | '，' | '-'))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !toks.is_empty() && toks.iter().all(|t| is_time_tok(t) || is_inout_tok(t)) {
+                    time_parts = toks.into_iter().map(ToString::to_string).collect();
+                    loc_part = loc_part[..pos].trim().to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    // 情况 2：空格分隔尾词 `太官署后堂 日 内`
+    if time_parts.is_empty() {
+        let mut tokens: Vec<&str> = loc_part.split_whitespace().collect();
+        let mut collected: Vec<&str> = Vec::new();
+        while tokens.len() >= 2 {
+            let last = *tokens.last().unwrap();
+            let sub: Vec<&str> = last
+                .split(['/', '·', '、'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !sub.is_empty() && sub.iter().all(|t| is_time_tok(t) || is_inout_tok(t)) {
+                tokens.pop();
+                for s in sub.into_iter().rev() {
+                    collected.push(s);
+                }
+            } else {
+                break;
+            }
+        }
+        if !collected.is_empty() {
+            collected.reverse();
+            time_parts = collected.into_iter().map(ToString::to_string).collect();
+            loc_part = tokens.join(" ");
+        }
+    }
+
+    let loc_clean = loc_part
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '-' | '—' | '、' | ',' | '，' | '。'))
+        .to_string();
+    let loc_ok = !loc_clean.is_empty()
+        && loc_clean.chars().count() <= 24
+        && !loc_clean.contains("://")
+        && !loc_clean.contains("drama-media:")
+        && (!time_parts.is_empty() || raw_line.trim().starts_with('第') || raw_line.trim().starts_with("场景"));
+    let location = loc_ok.then_some(loc_clean);
+    let time_of_day = (!time_parts.is_empty()).then(|| time_parts.join(" · "));
+    (location, time_of_day)
+}
+
 fn convert(
     p: &ProjectFile,
     lines: &[&str],
     name: &str,
     answer: Answer,
     analysis_source: &str,
+) -> Result<ScriptContext, EditorError> {
+    convert_with_style(p, lines, name, answer, analysis_source, None)
+}
+
+fn resolve_recommended_pack(
+    raw_pack: String,
+    edit_genre: &str,
+    profile_era: &str,
+    profile_style: &str,
+    profile_genre: &str,
+    project_style: Option<&Value>,
+) -> String {
+    let combined_style = format!(
+        "{} {} {}",
+        profile_style,
+        profile_genre,
+        project_style
+            .map(|v| format!(
+                "{} {} {} {} {} {}",
+                v["style_name"].as_str().unwrap_or(""),
+                v["visual_style"].as_str().unwrap_or(""),
+                v["style"].as_str().unwrap_or(""),
+                v["style_preset_name"].as_str().unwrap_or(""),
+                v["description"].as_str().unwrap_or(""),
+                v["rendering"].as_str().unwrap_or(""),
+            ))
+            .unwrap_or_default()
+    )
+    .to_lowercase();
+    let is_live_action_realistic = [
+        "35mm",
+        "写实",
+        "真人",
+        "胶片",
+        "电影写实",
+        "live-action",
+        "live action",
+        "photoreal",
+    ]
+    .iter()
+    .any(|kw| combined_style.contains(kw));
+    let has_explicit_anime = [
+        "二次元", "动漫", "动画", "赛博", "机甲动画", "anime", "cyberpunk",
+    ]
+    .iter()
+    .any(|kw| combined_style.contains(kw));
+    if raw_pack == "anime_cyber" && is_live_action_realistic && !has_explicit_anime {
+        if edit_genre == "suspense" {
+            "suspense_noir".to_string()
+        } else if profile_era.contains('古') {
+            "gufeng_ink".to_string()
+        } else {
+            "modern_urban".to_string()
+        }
+    } else {
+        raw_pack
+    }
+}
+
+pub(crate) fn from_precomputed_cloud(
+    p: &ProjectFile,
+    pre: &CloudEpisodeScriptAnalysis,
+    project_style: Option<&Value>,
+) -> Result<ScriptContext, EditorError> {
+    if pre.status != "ready" {
+        return Err(EditorError::invalid_input("云端预计算剧本定调尚未就绪"));
+    }
+    let Some(raw) = pre.analysis.as_ref() else {
+        return Err(EditorError::invalid_input("云端预计算剧本定调缺少结果内容"));
+    };
+    let answer: Answer = serde_json::from_value(raw.clone()).map_err(|err| {
+        eprintln!("[editor] 云端预计算剧本定调反序列化失败：{err}");
+        EditorError::invalid_input("云端预计算剧本定调返回格式异常")
+    })?;
+    if answer.scenes.is_empty() || answer.scenes.len() > 24 {
+        return Err(EditorError::invalid_input("云端预计算剧本定调未识别到有效场次"));
+    }
+    let cues = cue_index(p);
+    let total_scenes = answer.scenes.len();
+    let mut scenes = Vec::with_capacity(total_scenes);
+    let mut last = 0u64;
+    let mut prev_pos = 0u64;
+    for (i, scene) in answer.scenes.into_iter().enumerate() {
+        let position = if i == 0 {
+            0
+        } else {
+            let fallback = ((i as u64) * 10_000 / (total_scenes as u64))
+                .clamp(prev_pos + 1, 9_999 - (total_scenes - i - 1) as u64);
+            let candidate = pre.scene_positions_bp.get(i).copied().unwrap_or(fallback);
+            if candidate > prev_pos && candidate < 10_000 {
+                candidate
+            } else {
+                fallback
+            }
+        };
+        prev_pos = position;
+        let mut cue_id = None;
+        if i > 0 {
+            if let Some(keys) = pre.scene_dialogue_keys.get(i) {
+                for raw_key in keys {
+                    let key = normalized(raw_key);
+                    if key.chars().count() < 4 {
+                        continue;
+                    }
+                    if let Some(Some((id, t))) = cues.get(&key) {
+                        if *t > last {
+                            cue_id = Some(id.clone());
+                            last = *t;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let location = scene
+            .location
+            .map(|s| s.trim().chars().take(40).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let time_of_day = scene
+            .time_of_day
+            .map(|s| s.trim().chars().take(24).collect::<String>())
+            .filter(|s| !s.is_empty());
+        scenes.push(ScriptScene {
+            title: scene.title,
+            mood: scene.mood,
+            position,
+            cue_id,
+            scene_position: None,
+            location,
+            time_of_day,
+            direction: Some(scene.direction),
+        });
+    }
+    let profile = answer.project_profile;
+    let recommended_pack = resolve_recommended_pack(
+        answer.recommended_pack,
+        &answer.edit_genre,
+        &profile.era,
+        &profile.style,
+        &profile.genre,
+        project_style,
+    );
+    let source_name = pre
+        .source_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("episode-script.txt")
+        .chars()
+        .take(128)
+        .collect();
+    let ctx = ScriptContext {
+        source_name,
+        analysis_source: "cloud".into(),
+        genre: profile.genre,
+        era: profile.era,
+        style: profile.style,
+        tone: profile.tone,
+        palette: profile.palette,
+        synopsis: answer.synopsis,
+        episode_arc: answer.episode_arc,
+        pace: answer.pace,
+        edit_genre: answer.edit_genre,
+        recommended_pack,
+        characters: answer.characters.iter().map(|r| r.name.clone()).collect(),
+        cast: answer.characters,
+        scenes,
+    };
+    ctx.validate()?;
+    Ok(ctx)
+}
+
+fn convert_with_style(
+    p: &ProjectFile,
+    lines: &[&str],
+    name: &str,
+    answer: Answer,
+    analysis_source: &str,
+    project_style: Option<&Value>,
 ) -> Result<ScriptContext, EditorError> {
     let is_cloud = analysis_source == "cloud";
     if answer.scenes.is_empty() {
@@ -222,16 +551,48 @@ fn convert(
                 }
             }
         }
+        let mut location = scene
+            .location
+            .map(|s| s.trim().chars().take(40).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let mut time_of_day = scene
+            .time_of_day
+            .map(|s| s.trim().chars().take(24).collect::<String>())
+            .filter(|s| !s.is_empty());
+        if location.is_none() || time_of_day.is_none() {
+            for candidate_line in &lines[from..to.min(from + 2)] {
+                let (parsed_loc, parsed_tod) = parse_slugline_location_time(candidate_line);
+                if location.is_none() && parsed_loc.is_some() {
+                    location = parsed_loc;
+                }
+                if time_of_day.is_none() && parsed_tod.is_some() {
+                    time_of_day = parsed_tod;
+                }
+                if location.is_some() && time_of_day.is_some() {
+                    break;
+                }
+            }
+        }
         scenes.push(ScriptScene {
             title: scene.title,
             mood: scene.mood,
             position,
             cue_id,
             scene_position: None,
+            location,
+            time_of_day,
             direction: Some(scene.direction),
         });
     }
     let profile = answer.project_profile;
+    let recommended_pack = resolve_recommended_pack(
+        answer.recommended_pack,
+        &answer.edit_genre,
+        &profile.era,
+        &profile.style,
+        &profile.genre,
+        project_style,
+    );
     let ctx = ScriptContext {
         source_name: name.chars().take(128).collect(),
         analysis_source: analysis_source.into(),
@@ -244,7 +605,7 @@ fn convert(
         episode_arc: answer.episode_arc,
         pace: answer.pace,
         edit_genre: answer.edit_genre,
-        recommended_pack: answer.recommended_pack,
+        recommended_pack,
         characters: answer.characters.iter().map(|r| r.name.clone()).collect(),
         cast: answer.characters,
         scenes,
@@ -259,6 +620,8 @@ pub(crate) fn analyze_active(
     revision: u64,
     name: &str,
     raw: &str,
+    project_style: Option<&Value>,
+    force: bool,
 ) -> Result<ScriptContext, EditorError> {
     let _guard = ANALYZING
         .try_lock()
@@ -281,9 +644,21 @@ pub(crate) fn analyze_active(
     let analysis_source = if use_cloud { "cloud" } else { "codex" };
     let answer: Answer = if use_cloud {
         let req_id = uuid::Uuid::new_v4().simple().to_string();
+        let mut req_body = json!({ "lines": lines, "client_request_id": req_id });
+        if let Some(ps) = project_style.filter(|v| !v.is_null()) {
+            req_body["project_style"] = ps.clone();
+        }
+        if let Some(binding) = project.cloud_binding.as_ref() {
+            if binding.episode_ids.len() == 1 && binding.episode_ids[0] > 0 {
+                req_body["episode_id"] = json!(binding.episode_ids[0]);
+            }
+        }
+        if force {
+            req_body["force"] = json!(true);
+        }
         let resp = super::cloud::cloud_signed_post_json_sync(
             "/api/v1/desktop/editor/script-analyze",
-            &json!({ "lines": lines, "client_request_id": req_id }),
+            &req_body,
             120,
         )?;
         if resp.status == 426 {
@@ -314,8 +689,10 @@ pub(crate) fn analyze_active(
                 "云端剧本定调服务暂时不可用，请稍后重试",
             ));
         }
-        serde_json::from_str(&resp.body)
-            .map_err(|_| EditorError::invalid_input("云端剧本定调返回格式异常，请重试"))?
+        serde_json::from_str(&resp.body).map_err(|err| {
+            eprintln!("[editor] 云端剧本定调响应反序列化失败：{err}");
+            EditorError::invalid_input("云端剧本定调返回格式异常，请重试")
+        })?
     } else {
         let dir = tempfile::Builder::new()
             .prefix("hm-script-")
@@ -329,7 +706,7 @@ pub(crate) fn analyze_active(
     {
         return Err(changed());
     }
-    convert(&project, &lines, name, answer, analysis_source)
+    convert_with_style(&project, &lines, name, answer, analysis_source, project_style)
 }
 
 #[cfg(test)]
@@ -359,6 +736,7 @@ pub(super) mod tests {
             end_ms: 12100,
             text: "这次我来开车。".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         p
@@ -468,5 +846,94 @@ pub(super) mod tests {
             editing_context(&p, 0, 25000).unwrap()["scenes"][1]["anchor"],
             "estimate"
         );
+    }
+
+    #[test]
+    fn parses_chinese_slugline_location_and_time_of_day() {
+        assert_eq!(
+            parse_slugline_location_time("第1场 太官署后堂 日 内"),
+            (Some("太官署后堂".into()), Some("日 · 内".into()))
+        );
+        assert_eq!(
+            parse_slugline_location_time("1-2 秦地官道旁 晨 外"),
+            (Some("秦地官道旁".into()), Some("晨 · 外".into()))
+        );
+        assert_eq!(
+            parse_slugline_location_time("场景二：御书房（夜/内）"),
+            (Some("御书房".into()), Some("夜 · 内".into()))
+        );
+        assert_eq!(
+            parse_slugline_location_time("吕五：跪下说话！"),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn cloud_answer_ignores_future_unknown_fields_and_preserves_validation() {
+        let p = project();
+        let mut v = answer();
+        v["future_meta"] = json!(1);
+        v["project_profile"]["future_tag"] = json!("x");
+        v["characters"][0]["future_role_id"] = json!(7);
+        v["scenes"][0]["future_scene_note"] = json!("y");
+        v["scenes"][0]["direction"]["future_audio_hint"] = json!("z");
+        v["scenes"][0]["direction"]["silence_window"] = json!({
+            "mode": "tail",
+            "duration_ms": 2000,
+            "future_flag": true
+        });
+        let parsed: Answer = serde_json::from_value(v).expect("should ignore unknown fields");
+        let ctx = convert_with_style(&p, &LINES, "剧本.txt", parsed, "cloud", None)
+            .expect("should validate converted context");
+        assert_eq!(ctx.scenes.len(), 2);
+        assert_eq!(
+            ctx.scenes[0]
+                .direction
+                .as_ref()
+                .and_then(|d| d.silence_window.as_ref())
+                .map(|w| w.mode.as_str()),
+            Some("tail")
+        );
+    }
+
+    #[test]
+    fn precomputed_cloud_analysis_hydrates_subtitles_and_ignores_unknown_fields() {
+        let mut p = project();
+        let mut raw_answer = answer();
+        raw_answer["future_top_field"] = json!("ignored");
+        raw_answer["scenes"][0]["future_scene_field"] = json!(123);
+        raw_answer["scenes"][0]["location"] = json!("车站大厅");
+        raw_answer["scenes"][0]["time_of_day"] = json!("夜 内");
+        raw_answer["scenes"][0]["direction"]["future_dir_field"] = json!(true);
+        raw_answer["characters"][0]["future_char_field"] = json!("ok");
+
+        let pre = CloudEpisodeScriptAnalysis {
+            status: "ready".into(),
+            source_name: Some("episode-1.txt".into()),
+            input_fingerprint: Some("fp-123".into()),
+            analysis: Some(raw_answer),
+            scene_positions_bp: vec![0, 5000],
+            scene_dialogue_keys: vec![
+                vec!["我们赢了".into()],
+                vec!["这次我来开车".into()],
+            ],
+        };
+        let ctx = from_precomputed_cloud(&p, &pre, None).unwrap();
+        assert_eq!(ctx.analysis_source, "cloud");
+        assert_eq!(ctx.source_name, "episode-1.txt");
+        assert_eq!(ctx.scenes.len(), 2);
+        assert_eq!(ctx.scenes[0].location.as_deref(), Some("车站大厅"));
+        assert_eq!(ctx.scenes[0].time_of_day.as_deref(), Some("夜 内"));
+        assert_eq!(ctx.scenes[1].position, 5000);
+        assert_eq!(ctx.scenes[1].cue_id.as_deref(), Some("q1"));
+
+        let rev_before = p.revision;
+        let pack = ctx.recommended_pack.clone();
+        super::super::script_context::apply_initial(&mut p, ctx, Some(&pack)).unwrap();
+        assert_eq!(p.revision, rev_before);
+        assert!(super::super::script_context::current(&p).is_some());
+        assert_eq!(p.packaging.pack_code, "suspense_noir");
+        assert!(p.score_plan.is_some());
+        assert!(p.project_score.is_some());
     }
 }

@@ -43,6 +43,74 @@ export interface ProjectSummary {
   updated_at: string;
   modified_secs: number;
   disk_bytes: number;
+  cache_bytes?: number;
+  cloud_cache_bytes?: number;
+}
+
+export interface ExportArtifactWarning {
+  name: string;
+  path: string;
+  size_bytes: number;
+}
+
+export interface ProjectDeletePlan {
+  project_path: string;
+  project_dir: string;
+  project_name: string;
+  project_dir_bytes: number;
+  project_cache_bytes: number;
+  exclusive_cloud_cache_bytes: number;
+  exclusive_cloud_cache_file_count: number;
+  shared_cloud_cache_file_count: number;
+  has_local_external_media: boolean;
+  in_dir_exports: ExportArtifactWarning[];
+  unreadable_sibling_projects: number;
+}
+
+export interface DeleteProjectResponse {
+  projects: ProjectSummary[];
+  freed_project_bytes: number;
+  freed_cloud_cache_bytes: number;
+  deleted_cloud_cache_files: number;
+  total_freed_bytes: number;
+}
+
+export interface ClearProjectCacheResponse {
+  projects: ProjectSummary[];
+  freed_bytes: number;
+  removed_entries: number;
+}
+
+export interface StorageOverview {
+  data_root: string;
+  total_bytes: number;
+  projects_total_bytes: number;
+  projects_cache_bytes: number;
+  projects_count: number;
+  cloud_cache_total_bytes: number;
+  cloud_cache_orphan_bytes: number;
+  cloud_cache_orphan_files: number;
+  scoring_jobs_total_bytes: number;
+  scoring_jobs_orphan_bytes: number;
+  scoring_jobs_orphan_files: number;
+  toolbox_total_bytes: number;
+  toolbox_cleanable_bytes: number;
+  samples_total_bytes: number;
+  unreadable_projects: number;
+}
+
+export interface StorageCleanupRequest {
+  clear_project_caches: boolean;
+  clear_orphan_cloud_cache: boolean;
+  clear_orphan_scoring_jobs: boolean;
+  clear_toolbox_outputs: boolean;
+}
+
+export interface StorageCleanupResponse {
+  projects: ProjectSummary[];
+  freed_bytes: number;
+  removed_entries: number;
+  overview: StorageOverview;
 }
 
 export interface MiniToolDescriptor {

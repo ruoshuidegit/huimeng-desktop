@@ -334,6 +334,15 @@ pub fn assess_silence_justification(
 
     let has_mix_excuse = MIX_EXCUSES.iter().any(|k| combined.contains(k));
     let has_pause_cue = PAUSE_CUES.iter().any(|k| combined.contains(k));
+    if d.silence_kind.as_deref() == Some("no_bgm") && !has_mix_excuse {
+        let has_reason = d
+            .silence_reason
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty() && r.trim() != "无需留白");
+        if has_reason {
+            return SilenceVerdict::ExplicitScriptSilence;
+        }
+    }
     let has_high_drama = d.conflict_level.unwrap_or(0) >= 45
         || d.suspense_level.unwrap_or(0) >= 50
         || d.action_level.unwrap_or(0) >= 45
@@ -1710,6 +1719,20 @@ fn choose_diverse(
         return None;
     }
     let has_non_diegetic_tracks = pool.iter().any(|t| !t.is_diegetic_candidate);
+    let is_light_mood = matches!(scene.profile.id, "lively" | "daily" | "quiet")
+        || (script.is_some_and(|s| s.edit_genre == "comedy")
+            && !matches!(scene.profile.id, "ambush" | "chase" | "standoff" | "suspense"));
+    let is_sad_or_dark = |t: &Track| -> bool {
+        let ln = t.name.to_lowercase();
+        t.mood_tags.iter().any(|tag| tag == "lament")
+            || [
+                "虐恋", "悲伤", "伤心", "催泪", "苦情", "sad", "lament", "tragic", "horror",
+                "暗黑", "恐怖",
+            ]
+            .iter()
+            .any(|kw| ln.contains(kw))
+    };
+    let has_non_sad_tracks = pool.iter().any(|t| !is_sad_or_dark(t));
     let numbers: Vec<f64> = scene
         .profile
         .tempo
@@ -1771,6 +1794,11 @@ fn choose_diverse(
         };
 
         let match_bonus = (exact_match + func_match).min(6) as f64 * 0.48;
+        let polarity_penalty = if is_light_mood && has_non_sad_tracks && is_sad_or_dark(t) {
+            8.0
+        } else {
+            0.0
+        };
         let score = cost
             + err
             + short_pen
@@ -1778,6 +1806,7 @@ fn choose_diverse(
             + cross_mood_penalty
             + adj_change_penalty
             + reuse_fatigue
+            + polarity_penalty
             - match_bonus
             - script.map_or(0., |s| s.track_bonus(&t.name));
 
@@ -1835,7 +1864,8 @@ fn suggest_licensed_library_for_mood(profile_id: &str) -> &'static str {
         "vigilance" | "standoff" => "内置授权库：暗黑悬疑低鸣（Mystery Drone）",
         "chase" | "ambush" | "epic" => "内置授权库：高燃动作追击（Action Chase）",
         "lament" | "resolve" => "内置授权库：虐恋情绪钢琴（Emotional Piano）",
-        "quiet" | "lively" | "daily" => "内置授权库：甜宠温暖旋律（Warm Romance）",
+        "quiet" | "daily" => "内置授权库：甜宠温暖旋律（Warm Romance）",
+        "lively" => "内置授权库：轻快温暖旋律（Warm Romance / Comedy）",
         _ => "内置授权库：暗黑悬疑低鸣（Mystery Drone）",
     }
 }
@@ -2301,6 +2331,7 @@ mod tests {
             role: "dialogue".into(),
             start_ms: 11000,
             end_ms: 12000,
+            speaker: None,
             typo_hint: None,
         });
         let tracks = serde_json::to_value(&p.tracks).unwrap();
@@ -2334,6 +2365,7 @@ mod tests {
             role: "monologue".into(),
             start_ms: 2000,
             end_ms: 4100,
+            speaker: None,
             typo_hint: None,
         });
         project.markers.push(TimelineMarker {
@@ -2481,6 +2513,8 @@ mod tests {
             position: pos,
             cue_id: None,
             scene_position: None,
+            location: None,
+            time_of_day: None,
             direction: Some(SceneDirection {
                 beat: beat.into(),
                 intent: title.into(),
@@ -2639,6 +2673,8 @@ mod tests {
             position: pos,
             cue_id: None,
             scene_position: None,
+            location: None,
+            time_of_day: None,
             direction: Some(SceneDirection {
                 beat: beat.into(),
                 intent: title.into(),

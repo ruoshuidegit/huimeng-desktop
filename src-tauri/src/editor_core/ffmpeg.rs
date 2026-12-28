@@ -1737,6 +1737,7 @@ pub fn parse_srt(
             end_ms,
             role: super::styles::subtitle_role(&text).to_string(),
             text,
+            speaker: None,
             typo_hint,
         });
     }

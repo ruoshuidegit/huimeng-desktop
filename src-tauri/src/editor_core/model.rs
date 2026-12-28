@@ -237,7 +237,7 @@ pub struct MediaAsset {
     pub preview: Option<PreviewAssets>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudClipRef {
     pub episode_id: i64,
     pub episode_number: i64,
@@ -249,6 +249,40 @@ pub struct CloudClipRef {
     pub position: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// 分镜出场人物名单（来自云端分镜快照）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub characters: Vec<String>,
+    /// 本镜在画开口说话人（来自云端分镜快照）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speakers: Vec<String>,
+    /// 场次标题 / 地点 / 时辰（来自云端分镜快照）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_time_of_day: Option<String>,
+    /// 分镜景别提示（如 特写 / 近景 / 中近景 / 全景）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shot_framings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudCharacterRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_id: Option<i64>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub visual_clue: String,
+    /// 本机缓存的角色定妆参考图路径（仅本机转码用于识人，不对外暴露路径）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +298,28 @@ pub struct CloudBinding {
     pub delivery_fingerprint: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FlashbackSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    #[serde(default)]
+    pub flash_in_ms: u64,
+    #[serde(default)]
+    pub flash_out_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CloudFlashbackPlan {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub spans: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub starts_in_flashback: bool,
+    #[serde(default)]
+    pub ends_in_flashback: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CloudTrackClipInput {
     pub asset: MediaAsset,
@@ -271,6 +327,7 @@ pub struct CloudTrackClipInput {
     pub selection_start_ms: Option<u64>,
     pub selection_end_ms: Option<u64>,
     pub cloud_ref: CloudClipRef,
+    pub flashback_plan: Option<CloudFlashbackPlan>,
 }
 
 pub fn resolve_clip_trim_window(
@@ -311,6 +368,339 @@ pub struct TrackClip {
     pub rotation: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_ref: Option<CloudClipRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_effect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flashback_spans: Option<Vec<FlashbackSpan>>,
+}
+
+pub fn normalize_flashback_spans(clip: &TrackClip) -> Vec<FlashbackSpan> {
+    if clip.visual_effect.as_deref() != Some("flashback") || clip.duration_ms == 0 {
+        return Vec::new();
+    }
+    let dur = clip.duration_ms;
+    match clip.flashback_spans.as_ref() {
+        Some(raw) if !raw.is_empty() => {
+            let mut out: Vec<FlashbackSpan> = raw
+                .iter()
+                .filter_map(|sp| {
+                    let s = sp.start_ms.min(dur);
+                    let e = sp.end_ms.min(dur);
+                    if e.saturating_sub(s) < 100 {
+                        return None;
+                    }
+                    let span_dur = e - s;
+                    Some(FlashbackSpan {
+                        start_ms: s,
+                        end_ms: e,
+                        flash_in_ms: sp.flash_in_ms.min(span_dur / 2),
+                        flash_out_ms: sp.flash_out_ms.min(span_dur / 2),
+                    })
+                })
+                .collect();
+            out.sort_by_key(|sp| (sp.start_ms, sp.end_ms));
+            out
+        }
+        _ => vec![FlashbackSpan {
+            start_ms: 0,
+            end_ms: dur,
+            flash_in_ms: 0,
+            flash_out_ms: 0,
+        }],
+    }
+}
+
+pub fn slice_flashback_spans(
+    clip: &TrackClip,
+    local_start_ms: u64,
+    local_end_ms: u64,
+    out_dur_ms: u64,
+) -> (Option<String>, Option<Vec<FlashbackSpan>>) {
+    if clip.visual_effect.as_deref() != Some("flashback") || out_dur_ms == 0 {
+        return (clip.visual_effect.clone(), clip.flashback_spans.clone());
+    }
+    if clip.flashback_spans.is_none() {
+        return (Some("flashback".to_string()), None);
+    }
+    let slice_len = local_end_ms.saturating_sub(local_start_ms).max(1);
+    let scale = out_dur_ms as f64 / slice_len as f64;
+    let mut out: Vec<FlashbackSpan> = Vec::new();
+    for sp in normalize_flashback_spans(clip) {
+        let inter_s = sp.start_ms.max(local_start_ms);
+        let inter_e = sp.end_ms.min(local_end_ms);
+        if inter_e <= inter_s {
+            continue;
+        }
+        let s = (((inter_s - local_start_ms) as f64) * scale).round() as u64;
+        let e = (((inter_e - local_start_ms) as f64) * scale).round() as u64;
+        let s = s.min(out_dur_ms);
+        let e = e.min(out_dur_ms);
+        if e.saturating_sub(s) < 100 {
+            continue;
+        }
+        let flash_in_ms = if inter_s == sp.start_ms { sp.flash_in_ms } else { 0 };
+        let flash_out_ms = if inter_e == sp.end_ms { sp.flash_out_ms } else { 0 };
+        out.push(FlashbackSpan {
+            start_ms: s,
+            end_ms: e,
+            flash_in_ms: flash_in_ms.min((e - s) / 2),
+            flash_out_ms: flash_out_ms.min((e - s) / 2),
+        });
+    }
+    if out.is_empty() {
+        return (None, None);
+    }
+    let covered: u64 = out.iter().map(|sp| sp.end_ms - sp.start_ms).sum();
+    if out.len() == 1
+        && covered.saturating_mul(100) >= out_dur_ms.saturating_mul(95)
+        && out[0].flash_in_ms == 0
+        && out[0].flash_out_ms == 0
+    {
+        return (Some("flashback".to_string()), None);
+    }
+    (Some("flashback".to_string()), Some(out))
+}
+
+/// 恒速修剪平移回忆区间：正 head_delta_ms 向左切头，负值向左拉长恢复前段。
+pub fn shift_flashback_spans(
+    clip: &TrackClip,
+    head_delta_ms: i64,
+    new_dur_ms: u64,
+) -> (Option<String>, Option<Vec<FlashbackSpan>>) {
+    if clip.visual_effect.as_deref() != Some("flashback") || new_dur_ms == 0 {
+        return (clip.visual_effect.clone(), clip.flashback_spans.clone());
+    }
+    if clip.flashback_spans.is_none() {
+        return (Some("flashback".to_string()), None);
+    }
+    let max_e = new_dur_ms as i64;
+    let mut out: Vec<FlashbackSpan> = Vec::new();
+    for sp in normalize_flashback_spans(clip) {
+        let raw_s = sp.start_ms as i64 - head_delta_ms;
+        let raw_e = sp.end_ms as i64 - head_delta_ms;
+        if raw_e <= 0 || raw_s >= max_e {
+            continue;
+        }
+        let s = raw_s.max(0) as u64;
+        let e = raw_e.min(max_e) as u64;
+        if e.saturating_sub(s) < 100 {
+            continue;
+        }
+        let flash_in_ms = if raw_s >= 0 { sp.flash_in_ms } else { 0 };
+        let flash_out_ms = if raw_e <= max_e { sp.flash_out_ms } else { 0 };
+        out.push(FlashbackSpan {
+            start_ms: s,
+            end_ms: e,
+            flash_in_ms: flash_in_ms.min((e - s) / 2),
+            flash_out_ms: flash_out_ms.min((e - s) / 2),
+        });
+    }
+    if out.is_empty() {
+        return (None, None);
+    }
+    let covered: u64 = out.iter().map(|sp| sp.end_ms - sp.start_ms).sum();
+    if out.len() == 1
+        && covered.saturating_mul(100) >= new_dur_ms.saturating_mul(95)
+        && out[0].flash_in_ms == 0
+        && out[0].flash_out_ms == 0
+    {
+        return (Some("flashback".to_string()), None);
+    }
+    (Some("flashback".to_string()), Some(out))
+}
+
+pub fn clip_ends_in_flashback(clip: &TrackClip) -> bool {
+    if clip.visual_effect.as_deref() != Some("flashback") {
+        return false;
+    }
+    let spans = normalize_flashback_spans(clip);
+    spans
+        .last()
+        .is_some_and(|sp| sp.end_ms >= clip.duration_ms.saturating_sub(200))
+}
+
+pub fn clip_starts_in_flashback(clip: &TrackClip) -> bool {
+    if clip.visual_effect.as_deref() != Some("flashback") {
+        return false;
+    }
+    let spans = normalize_flashback_spans(clip);
+    spans.first().is_some_and(|sp| sp.start_ms <= 120)
+}
+
+pub fn apply_cloud_flashback_and_transitions(
+    clips: &mut [TrackClip],
+    plans: &[Option<CloudFlashbackPlan>],
+    asset_durations: &[u64],
+) {
+    apply_cloud_flashback_and_transitions_with_prev(clips, plans, asset_durations, None);
+}
+
+pub fn apply_cloud_flashback_and_transitions_with_prev(
+    clips: &mut [TrackClip],
+    plans: &[Option<CloudFlashbackPlan>],
+    asset_durations: &[u64],
+    prev_tail: Option<&TrackClip>,
+) {
+    let mut prev_ends_fb = prev_tail.is_some_and(clip_ends_in_flashback);
+    let mut prev_dur_opt = prev_tail.map(|c| c.duration_ms);
+    let mut prev_scene_pos =
+        prev_tail.and_then(|c| c.cloud_ref.as_ref().map(|r| r.scene_position));
+    for i in 0..clips.len() {
+        let dur_ms = clips[i].duration_ms;
+        let has_prev = i > 0 || prev_dur_opt.is_some();
+        let min_dur = prev_dur_opt.map_or(dur_ms, |pd| pd.min(dur_ms));
+        let curr_scene_pos = clips[i].cloud_ref.as_ref().map(|r| r.scene_position);
+        let plan = plans.get(i).and_then(|p| p.as_ref());
+
+        if let Some(p) = plan {
+            if p.mode == "full" {
+                clips[i].visual_effect = Some("flashback".to_string());
+                if !has_prev {
+                    let flash_in = (dur_ms / 4).clamp(100, 300);
+                    clips[i].flashback_spans = Some(vec![FlashbackSpan {
+                        start_ms: 0,
+                        end_ms: dur_ms,
+                        flash_in_ms: flash_in,
+                        flash_out_ms: 0,
+                    }]);
+                } else {
+                    clips[i].flashback_spans = None;
+                    if !prev_ends_fb {
+                        if min_dur >= 1200 {
+                            clips[i].transition = Some("fadewhite".to_string());
+                            clips[i].transition_duration_ms = Some(300);
+                        } else if dur_ms >= 600 {
+                            clips[i].flashback_spans = Some(vec![FlashbackSpan {
+                                start_ms: 0,
+                                end_ms: dur_ms,
+                                flash_in_ms: 300.min(dur_ms / 2),
+                                flash_out_ms: 0,
+                            }]);
+                        }
+                    }
+                }
+                prev_ends_fb = true;
+                prev_dur_opt = Some(dur_ms);
+                prev_scene_pos = curr_scene_pos;
+                continue;
+            }
+
+            if p.mode == "partial" && !p.spans.is_empty() {
+                let src_in = clips[i].source_in_ms;
+                let src_dur = asset_durations.get(i).copied().unwrap_or(0);
+                let speed = clips[i].speed.max(0.1);
+                let used_src = ((dur_ms as f64) * speed).round() as u64;
+                let is_cropped = src_dur > 0 && (src_in > 0 || src_dur > used_src.saturating_add(120));
+                let mut projected: Vec<(u64, u64)> = Vec::new();
+                for &[sr, er] in &p.spans {
+                    let (s_ms, e_ms) = if is_cropped {
+                        let abs_s = ((src_dur as f64) * sr.clamp(0.0, 1.0)).round() as u64;
+                        let abs_e = ((src_dur as f64) * er.clamp(0.0, 1.0)).round() as u64;
+                        let inter_s = abs_s.max(src_in);
+                        let inter_e = abs_e.min(src_in.saturating_add(used_src));
+                        if inter_e.saturating_sub(inter_s) < 200 {
+                            continue;
+                        }
+                        let ls = (((inter_s - src_in) as f64) / speed).round() as u64;
+                        let le = (((inter_e - src_in) as f64) / speed).round() as u64;
+                        (ls.min(dur_ms), le.min(dur_ms))
+                    } else {
+                        let ls = ((dur_ms as f64) * sr.clamp(0.0, 1.0)).round() as u64;
+                        let le = ((dur_ms as f64) * er.clamp(0.0, 1.0)).round() as u64;
+                        (ls.min(dur_ms), le.min(dur_ms))
+                    };
+                    if e_ms.saturating_sub(s_ms) >= 200 {
+                        projected.push((s_ms, e_ms));
+                    }
+                }
+
+                let covered: u64 = projected.iter().map(|(s, e)| e - s).sum();
+                if is_cropped && !projected.is_empty() && covered.saturating_mul(100) >= dur_ms.saturating_mul(92) {
+                    clips[i].visual_effect = Some("flashback".to_string());
+                    if !has_prev {
+                        let flash_in = (dur_ms / 4).clamp(100, 300);
+                        clips[i].flashback_spans = Some(vec![FlashbackSpan {
+                            start_ms: 0,
+                            end_ms: dur_ms,
+                            flash_in_ms: flash_in,
+                            flash_out_ms: 0,
+                        }]);
+                    } else {
+                        clips[i].flashback_spans = None;
+                        if !prev_ends_fb {
+                            if min_dur >= 1200 {
+                                clips[i].transition = Some("fadewhite".to_string());
+                                clips[i].transition_duration_ms = Some(300);
+                            } else if dur_ms >= 600 {
+                                clips[i].flashback_spans = Some(vec![FlashbackSpan {
+                                    start_ms: 0,
+                                    end_ms: dur_ms,
+                                    flash_in_ms: 300.min(dur_ms / 2),
+                                    flash_out_ms: 0,
+                                }]);
+                            }
+                        }
+                    }
+                    prev_ends_fb = true;
+                    prev_dur_opt = Some(dur_ms);
+                    prev_scene_pos = curr_scene_pos;
+                    continue;
+                }
+
+                let mut spans_out: Vec<FlashbackSpan> = Vec::new();
+                for (sp_idx, (s_ms, e_ms)) in projected.into_iter().enumerate() {
+                    let starts_at_head = sp_idx == 0 && s_ms <= 120;
+                    let ends_at_tail = e_ms >= dur_ms.saturating_sub(200);
+                    let flash_in_ms = if starts_at_head && has_prev && !prev_ends_fb && min_dur >= 1200 {
+                        clips[i].transition = Some("fadewhite".to_string());
+                        clips[i].transition_duration_ms = Some(300);
+                        0
+                    } else {
+                        300.min((e_ms - s_ms) / 2)
+                    };
+                    let flash_out_ms = if ends_at_tail {
+                        0
+                    } else {
+                        200.min((e_ms - s_ms) / 2)
+                    };
+                    spans_out.push(FlashbackSpan {
+                        start_ms: s_ms,
+                        end_ms: e_ms,
+                        flash_in_ms,
+                        flash_out_ms,
+                    });
+                }
+                if !spans_out.is_empty() {
+                    let ends_fb = spans_out
+                        .last()
+                        .is_some_and(|sp| sp.end_ms >= dur_ms.saturating_sub(200));
+                    clips[i].visual_effect = Some("flashback".to_string());
+                    clips[i].flashback_spans = Some(spans_out);
+                    prev_ends_fb = ends_fb;
+                    prev_dur_opt = Some(dur_ms);
+                    prev_scene_pos = curr_scene_pos;
+                    continue;
+                }
+            }
+        }
+
+        if prev_ends_fb && has_prev && min_dur >= 1200 {
+            clips[i].transition = Some("fadewhite".to_string());
+            clips[i].transition_duration_ms = Some(200);
+        } else if has_prev && !prev_ends_fb && min_dur >= 1500
+            && prev_scene_pos.is_some() && curr_scene_pos.is_some() && prev_scene_pos != curr_scene_pos
+        {
+            clips[i].transition = Some("fade".to_string());
+            clips[i].transition_duration_ms = Some(250);
+        }
+        prev_ends_fb = false;
+        prev_dur_opt = Some(dur_ms);
+        prev_scene_pos = curr_scene_pos;
+    }
 }
 
 impl TrackClip {
@@ -348,6 +738,8 @@ pub struct SubtitleCue {
     pub end_ms: u64,
     pub text: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typo_hint: Option<TypoHint>,
 }
@@ -1437,6 +1829,8 @@ pub struct ProjectFile {
     pub last_clips_zip_export: Option<ClipsZipExportReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_binding: Option<CloudBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_characters: Vec<CloudCharacterRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_polish_review: Option<PolishReviewRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1748,6 +2142,10 @@ pub fn init_project_from_media_list(
             flip_horizontal: false,
             rotation: 0,
             cloud_ref: None,
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
         });
         cursor = cursor.saturating_add(dur);
         if seen_media.insert(asset.media_id.clone()) {
@@ -1803,6 +2201,7 @@ pub fn init_project_from_media_list(
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: None,
+        cloud_characters: Vec::new(),
         last_polish_review: None,
         review_notes: Vec::new(),
         updated_at: now_iso(),
@@ -1839,6 +2238,8 @@ pub fn init_project_from_cloud_clips(
     let mut source_media: Vec<MediaAsset> = Vec::new();
     let mut seen_media: HashSet<String> = HashSet::new();
     let mut clips: Vec<TrackClip> = Vec::with_capacity(clips_input.len());
+    let mut plans: Vec<Option<CloudFlashbackPlan>> = Vec::with_capacity(clips_input.len());
+    let mut asset_durations: Vec<u64> = Vec::with_capacity(clips_input.len());
     let mut cursor: u64 = 0;
 
     for (idx, item) in clips_input.into_iter().enumerate() {
@@ -1847,6 +2248,8 @@ pub fn init_project_from_cloud_clips(
             item.selection_start_ms,
             item.selection_end_ms,
         );
+        asset_durations.push(item.asset.duration_ms);
+        plans.push(item.flashback_plan);
         clips.push(TrackClip {
             clip_id: format!("clip_{}", idx + 1),
             media_id: item.asset.media_id.clone(),
@@ -1863,12 +2266,17 @@ pub fn init_project_from_cloud_clips(
             flip_horizontal: false,
             rotation: 0,
             cloud_ref: Some(item.cloud_ref),
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
         });
         cursor = cursor.saturating_add(dur);
         if seen_media.insert(item.asset.media_id.clone()) {
             source_media.push(item.asset);
         }
     }
+    apply_cloud_flashback_and_transitions(&mut clips, &plans, &asset_durations);
 
     let mut kept_markers = markers;
     kept_markers.truncate(MAX_TIMELINE_MARKERS);
@@ -1921,6 +2329,7 @@ pub fn init_project_from_cloud_clips(
         last_stems_export: None,
         last_clips_zip_export: None,
         cloud_binding: Some(binding),
+        cloud_characters: Vec::new(),
         last_polish_review: None,
         review_notes: Vec::new(),
         updated_at: now_iso(),
@@ -1996,6 +2405,10 @@ pub fn append_media_to_project(
             flip_horizontal: false,
             rotation: 0,
             cloud_ref: None,
+            transition: None,
+            transition_duration_ms: None,
+            visual_effect: None,
+            flashback_spans: None,
         };
         cursor = cursor.saturating_add(dur);
         added.push(clip);

@@ -70,11 +70,9 @@ fn key(project: &ProjectFile, tools: &FfmpegTools, lufs: f64) -> Result<String, 
     let mut h = Sha256::new();
     h.update(b"hm-render-v2");
     let policy = super::entitlement::resolve_export_security_policy();
-    if policy.add_trial_watermark {
-        h.update(b"|wm|");
-        if let Some(ref tid) = policy.trace_id {
-            h.update(tid.as_bytes());
-        }
+    if let Some(ref tid) = policy.trace_id {
+        h.update(b"|tr|");
+        h.update(tid.as_bytes());
     }
     h.update(env!("CARGO_PKG_VERSION"));
     h.update(timeline_key(project)?);

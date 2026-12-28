@@ -1164,6 +1164,7 @@ mod tests {
                 end_ms: 120,
                 text: "累死我了".into(),
                 role: "dialogue".into(),
+                speaker: None,
                 typo_hint: None,
             },
             crate::editor_core::model::SubtitleCue {
@@ -1172,6 +1173,7 @@ mod tests {
                 end_ms: 260,
                 text: "死都不怕".into(),
                 role: "monologue".into(),
+                speaker: None,
                 typo_hint: None,
             },
         ];

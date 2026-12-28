@@ -40,6 +40,7 @@ pub const DESKTOP_CAPABILITIES: &[&str] = &[
     "live_pointer",
     "review_notes",
     "atomic_project_guard",
+    "overlay_edit",
 ];
 const MAX_BACKGROUND_JOBS: usize = 64;
 
@@ -129,6 +130,7 @@ pub struct LocalServerHandle {
     on_change: StateChangeCallback,
     on_live_change: Mutex<Option<LiveChangeCallback>>,
     on_wake_editor: Mutex<Option<WakeEditorCallback>>,
+    before_cache_cleanup: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     async_handle: Mutex<Option<tokio::runtime::Handle>>,
     write_session: Arc<AtomicBool>,
     jobs: Arc<Mutex<HashMap<String, BackgroundJobRecord>>>,
@@ -230,6 +232,20 @@ impl LocalServerHandle {
 
     pub fn wake_editor_window(&self) {
         if let Ok(guard) = self.on_wake_editor.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+    }
+
+    pub fn set_before_cache_cleanup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.before_cache_cleanup.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    fn notify_before_cache_cleanup(&self) {
+        if let Ok(guard) = self.before_cache_cleanup.lock() {
             if let Some(cb) = guard.as_ref() {
                 cb();
             }
@@ -818,6 +834,7 @@ fn start_local_server_with_options(
         on_change,
         on_live_change: Mutex::new(None),
         on_wake_editor: Mutex::new(None),
+        before_cache_cleanup: Mutex::new(None),
         async_handle: Mutex::new(None),
         write_session: Arc::new(AtomicBool::new(write_session)),
         jobs: Arc::new(Mutex::new(HashMap::new())),
@@ -1541,13 +1558,57 @@ fn dispatch_live_rpc(
                 c_act == c_tgt
             })
         };
-        let deleted = super::projects::delete_project(&target_path)?;
+        let purge_cloud = params["delete_cloud_cache"].as_bool().unwrap_or(false);
+        if matches_active {
+            server.notify_before_cache_cleanup();
+        }
+        let deleted = super::storage::delete_project_with_options(&target_path, purge_cloud)?;
         if matches_active {
             server.clear_active_project();
         } else {
             server.notify_change();
         }
-        return Ok(deleted);
+        return serde_json::to_value(deleted)
+            .map_err(|e| EditorError::io_error(format!("序列化删除结果失败: {e}")));
+    }
+    if method == "project.clear_cache" {
+        let proj_raw = params["project_path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| EditorError::invalid_input("缺少 project_path"))?;
+        let target_path = PathBuf::from(proj_raw);
+        let matches_active = {
+            let guard = server.state.lock().unwrap();
+            guard.project_path.as_ref().is_some_and(|active_path| {
+                let c_act = fs::canonicalize(active_path).unwrap_or_else(|_| active_path.clone());
+                let c_tgt = fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+                c_act == c_tgt
+            })
+        };
+        if matches_active {
+            server.notify_before_cache_cleanup();
+        }
+        let outcome = super::storage::clear_project_cache(&target_path)?;
+        server.notify_change();
+        return serde_json::to_value(outcome)
+            .map_err(|e| EditorError::io_error(format!("序列化清理缓存结果失败: {e}")));
+    }
+    if method == "storage.overview" {
+        let overview = super::storage::inspect_storage_overview()?;
+        return serde_json::to_value(overview)
+            .map_err(|e| EditorError::io_error(format!("序列化存储概览失败: {e}")));
+    }
+    if method == "storage.cleanup" {
+        let req: super::storage::StorageCleanupRequest = serde_json::from_value(params.clone())
+            .map_err(|e| EditorError::invalid_input(format!("清理参数无效: {e}")))?;
+        if req.clear_project_caches {
+            server.notify_before_cache_cleanup();
+        }
+        let outcome = super::storage::cleanup_storage(&req)?;
+        server.notify_change();
+        return serde_json::to_value(outcome)
+            .map_err(|e| EditorError::io_error(format!("序列化存储清理结果失败: {e}")));
     }
     if method == "project.close" {
         server.clear_active_project();
@@ -1834,6 +1895,8 @@ fn start_background_job(
                             "total_clips": outcome.total_clips,
                             "total_skipped_clips": outcome.total_skipped_clips,
                             "cloud_binding": outcome.opened_project.cloud_binding,
+                            "script_context_applied": outcome.opened_project.script_context.as_ref().is_some_and(|c| c.is_codex()),
+                            "script_context_source": outcome.opened_project.script_context.as_ref().map(|c| c.analysis_source.clone()),
                         })),
                         None,
                     );
@@ -2092,12 +2155,16 @@ fn start_background_job(
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
                     let expected_proj_id = snapshot_proj.project_id.clone();
+                    let project_style = job_params.get("project_style").filter(|v| !v.is_null());
+                    let force = job_params["force"].as_bool().unwrap_or(false);
                     super::script_analysis::analyze_active(
                         &srv,
                         &snapshot_proj.project_id,
                         base_revision,
                         name,
                         text,
+                        project_style,
+                        force,
                     )
                     .and_then(|ctx| {
                         let ctx_val = serde_json::to_value(&ctx)
@@ -2207,14 +2274,41 @@ fn start_background_job(
                         .and_then(|rep| {
                             let val = serde_json::to_value(&rep)
                                 .map_err(|e| EditorError::io_error(format!("序列化质检结果失败: {e}")))?;
-                            let still_active = {
-                                let guard = srv.state.lock().unwrap();
-                                guard.project_path.as_deref() == Some(base_path.as_path())
+                            let qc_passed = matches!(
+                                rep.status,
+                                super::av_sync::SyncStatus::Aligned
+                                    | super::av_sync::SyncStatus::Corrected
+                            );
+                            let (still_active, updated_proj) = {
+                                let mut guard = srv.state.lock().unwrap();
+                                let same = guard.project_path.as_deref() == Some(base_path.as_path())
                                     && guard
                                         .project
                                         .as_ref()
-                                        .is_some_and(|p| p.project_id == snapshot_proj.project_id)
+                                        .is_some_and(|p| p.project_id == snapshot_proj.project_id);
+                                let mut saved = None;
+                                if same {
+                                    if let Some(ref mut proj) = guard.project {
+                                        if let Some(ref mut last) = proj.last_render {
+                                            let matches_out = super::render::canonical_path_key(
+                                                Path::new(video_raw),
+                                            ) == super::render::canonical_path_key(Path::new(
+                                                &last.output_path,
+                                            ));
+                                            if matches_out {
+                                                last.audit_passed = qc_passed;
+                                                if save_project_atomic(&base_path, proj).is_ok() {
+                                                    saved = Some(proj.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (same, saved)
                             };
+                            if let Some(ref updated) = updated_proj {
+                                (srv.on_change)(Some(&base_path), Some(updated));
+                            }
                             if still_active {
                                 if let Ok(ptr) = live::update_live_progress(
                                     &base_path,
@@ -2222,11 +2316,7 @@ fn start_background_job(
                                     base_revision,
                                     LiveProgressUpdate {
                                         phase: Some(LivePhase::Finalized),
-                                        audit_status: Some(if matches!(
-                                            rep.status,
-                                            super::av_sync::SyncStatus::Aligned
-                                                | super::av_sync::SyncStatus::Corrected
-                                        ) {
+                                        audit_status: Some(if qc_passed {
                                             LiveAuditStatus::Passed
                                         } else {
                                             LiveAuditStatus::IssuesFound

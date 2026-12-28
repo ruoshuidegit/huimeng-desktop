@@ -33,6 +33,8 @@ import { ProjectScoreCard, ScoreInspector } from "./ScoreInspector";
 import { SoundLibraryDrawer } from "./SoundLibraryDrawer";
 import { AiCopilotPanel } from "./AiCopilotPanel";
 import CloudPullModal from "./CloudPullModal";
+import ContextMenu, { type ContextMenuEntry } from "./ContextMenu";
+import { hasSelectionContainingTarget, shouldAllowNativeContextMenu } from "./contextMenuModel";
 import type { CloudAuthStatus } from "./cloudPullModel";
 import { LiveProgressBar, type LivePointer, type LiveVersionEntry } from "./LiveProgressBar";
 import { ReviewNotesPanel, type ReviewNote } from "./ReviewNotesPanel";
@@ -1280,6 +1282,8 @@ export default function LocalEditor() {
     clearLegacyThemeAttribute();
   }, []);
 
+  const closeTimelineContextMenu = useCallback(() => setContextMenu(null), []);
+
   useEffect(() => {
     const closeMenus = () => {
       setContextMenu(null);
@@ -1293,11 +1297,21 @@ export default function LocalEditor() {
         setSmartSplitOpen(false);
       }
     };
+    const onDocumentContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const sel = hasSelectionContainingTarget(e.target);
+      if (!shouldAllowNativeContextMenu(e.target, sel.text, sel.containsTarget)) {
+        e.preventDefault();
+        setContextMenu(null);
+      }
+    };
     window.addEventListener("pointerdown", closeMenus);
     window.addEventListener("keydown", onEsc);
+    document.addEventListener("contextmenu", onDocumentContextMenu);
     return () => {
       window.removeEventListener("pointerdown", closeMenus);
       window.removeEventListener("keydown", onEsc);
+      document.removeEventListener("contextmenu", onDocumentContextMenu);
     };
   }, []);
 
@@ -3852,7 +3866,11 @@ export default function LocalEditor() {
     [pendingDrafts, pinnedDraftId, hoveredDraftId],
   );
   const introPreview = activePreviewDraft && activePreviewDraft.base_revision === project?.revision
-    ? smartPlan(activePreviewDraft)?.intro_cards ?? [] : [];
+    ? [
+        ...(smartPlan(activePreviewDraft)?.intro_cards ?? []),
+        ...(smartPlan(activePreviewDraft)?.scene_cards ?? []),
+      ]
+    : [];
 
   useEffect(() => {
     if (pinnedDraftId && !pendingDrafts.some((d) => d.draft_id === pinnedDraftId)) {
@@ -7057,7 +7075,7 @@ export default function LocalEditor() {
                   <div key={"intro:" + item.overlay_id} className="hm-draft-preview-block is-overlay"
                     style={{ left: item.start_ms / totalDurationMs * trackCanvasWidth,
                       width: (item.end_ms - item.start_ms) / totalDurationMs * trackCanvasWidth }}
-                    title={"拟添加人物登场卡：" + item.text}>+{item.text}</div>
+                    title={(item.slot_type === "plot_caption" ? "拟添加场景介绍卡：" : "拟添加人物登场卡：") + item.text}>+{item.text}</div>
                 )}
                 {activePreviewDraft &&
                   totalDurationMs > 0 &&
@@ -7643,74 +7661,93 @@ export default function LocalEditor() {
           </div>
         </div>
       )}
-      {contextMenu && (
-        <div
-          className="hm-context-menu"
-          role="menu"
-          style={{ left: Math.min(contextMenu.x, window.innerWidth - 196), top: Math.min(contextMenu.y, window.innerHeight - 260) }}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          {contextMenu.kind === "video" ? (() => {
+      <ContextMenu
+        open={Boolean(contextMenu)}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        ariaLabel={contextMenu?.kind === "video" ? "视频片段操作菜单" : "音频片段操作菜单"}
+        onClose={closeTimelineContextMenu}
+        items={(() => {
+          if (!contextMenu) return [] as ContextMenuEntry[];
+          if (contextMenu.kind === "video") {
             const vc = videoClips.find((c) => c.clip_id === contextMenu.clipId);
-            if (!vc) return null;
-            return (
-              <>
-                <button type="button" role="menuitem" className="hm-menu-item"
-                  disabled={!clipUnderPlayhead || vc.locked || Boolean(vTrack?.locked)}
-                  onClick={() => { setContextMenu(null); handleSplitAtPlayhead(); }}>在此分割 (S)</button>
-                <button type="button" role="menuitem" className="hm-menu-item"
-                  disabled={vc.locked || Boolean(vTrack?.locked)}
-                  onClick={() => { setContextMenu(null); handleTransformClip(vc.clip_id, { flip_horizontal: !vc.flip_horizontal }); }}>
-                  {vc.flip_horizontal ? "取消水平镜像" : "水平镜像"}
-                </button>
-                <button type="button" role="menuitem" className="hm-menu-item"
-                  disabled={vc.locked || Boolean(vTrack?.locked)}
-                  onClick={() => { setContextMenu(null); handleTransformClip(vc.clip_id, { rotation: ((vc.rotation ?? 0) + 90) % 360 }); }}>
-                  顺时针旋转 90°
-                </button>
-                <button type="button" role="menuitem" className="hm-menu-item"
-                  disabled={vc.locked || Boolean(vTrack?.locked)}
-                  onClick={() => { setContextMenu(null); handleDetachOriginalAudio(vc.clip_id); }}>
-                  分离音频至 A2
-                </button>
-                <button type="button" role="menuitem" className="hm-menu-item"
-                  onClick={() => { setClipboardClip({ kind: "video", clipId: vc.clip_id }); setContextMenu(null); notifyOk("已复制视频片段"); }}>
-                  复制 (⌘C)
-                </button>
-                <div className="hm-menu-sep" />
-                <button type="button" role="menuitem" className="hm-menu-item"
-                  onClick={() => {
-                    setContextMenu(null);
-                    void runAction("切换片段锁", () => invoke<EditorActionResult>("editor_toggle_clip_lock", { clipId: vc.clip_id, locked: !vc.locked }), (res) => applyResult(res, vc.locked ? "已解锁片段" : "已锁定片段"));
-                  }}>
-                  {vc.locked ? "解锁片段" : "锁定片段"}
-                </button>
-                <button type="button" role="menuitem" className="hm-menu-item is-danger"
-                  disabled={vc.locked || Boolean(vTrack?.locked) || videoClips.length <= 1}
-                  onClick={() => { setContextMenu(null); handleRemoveVideoClip(vc.clip_id); }}>
-                  删除片段 (Delete)
-                </button>
-              </>
-            );
-          })() : (() => {
-            const ac = audioClips.find((c) => c.clip_id === contextMenu.clipId);
-            if (!ac) return null;
-            return (
-              <>
-                <button type="button" role="menuitem" className="hm-menu-item"
-                  onClick={() => { setClipboardClip({ kind: "audio", clipId: ac.clip_id }); setContextMenu(null); notifyOk("已复制音频片段"); }}>
-                  复制 (⌘C)
-                </button>
-                <button type="button" role="menuitem" className="hm-menu-item is-danger"
-                  disabled={ac.locked}
-                  onClick={() => { setContextMenu(null); handleRemoveSelectedAudio(); }}>
-                  删除音频 (Delete)
-                </button>
-              </>
-            );
-          })()}
-        </div>
-      )}
+            if (!vc) return [] as ContextMenuEntry[];
+            const lockedOrTrackLocked = vc.locked || Boolean(vTrack?.locked);
+            return [
+              {
+                id: "split",
+                label: "在此分割 (S)",
+                disabled: !clipUnderPlayhead || lockedOrTrackLocked,
+                onSelect: () => handleSplitAtPlayhead(),
+              },
+              {
+                id: "flip",
+                label: vc.flip_horizontal ? "取消水平镜像" : "水平镜像",
+                disabled: lockedOrTrackLocked,
+                onSelect: () => handleTransformClip(vc.clip_id, { flip_horizontal: !vc.flip_horizontal }),
+              },
+              {
+                id: "rotate",
+                label: "顺时针旋转 90°",
+                disabled: lockedOrTrackLocked,
+                onSelect: () => handleTransformClip(vc.clip_id, { rotation: ((vc.rotation ?? 0) + 90) % 360 }),
+              },
+              {
+                id: "detach",
+                label: "分离音频至 A2",
+                disabled: lockedOrTrackLocked,
+                onSelect: () => handleDetachOriginalAudio(vc.clip_id),
+              },
+              {
+                id: "copy-v",
+                label: "复制 (⌘C)",
+                onSelect: () => {
+                  setClipboardClip({ kind: "video", clipId: vc.clip_id });
+                  notifyOk("已复制视频片段");
+                },
+              },
+              { kind: "separator", id: "sep-v1" },
+              {
+                id: "lock",
+                label: vc.locked ? "解锁片段" : "锁定片段",
+                onSelect: () => {
+                  void runAction(
+                    "切换片段锁",
+                    () => invoke<EditorActionResult>("editor_toggle_clip_lock", { clipId: vc.clip_id, locked: !vc.locked }),
+                    (res) => applyResult(res, vc.locked ? "已解锁片段" : "已锁定片段"),
+                  );
+                },
+              },
+              {
+                id: "remove-v",
+                label: "删除片段 (Delete)",
+                danger: true,
+                disabled: lockedOrTrackLocked || videoClips.length <= 1,
+                onSelect: () => handleRemoveVideoClip(vc.clip_id),
+              },
+            ] as ContextMenuEntry[];
+          }
+          const ac = audioClips.find((c) => c.clip_id === contextMenu.clipId);
+          if (!ac) return [] as ContextMenuEntry[];
+          return [
+            {
+              id: "copy-a",
+              label: "复制 (⌘C)",
+              onSelect: () => {
+                setClipboardClip({ kind: "audio", clipId: ac.clip_id });
+                notifyOk("已复制音频片段");
+              },
+            },
+            {
+              id: "remove-a",
+              label: "删除音频 (Delete)",
+              danger: true,
+              disabled: ac.locked,
+              onSelect: () => handleRemoveSelectedAudio(),
+            },
+          ] as ContextMenuEntry[];
+        })()}
+      />
         </div>
       )}
 

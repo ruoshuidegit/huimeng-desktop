@@ -280,6 +280,15 @@ fn make_piece(
         next.fade_in_ms = 0;
         next.fade_out_ms = 0;
     }
+    let local_s = d.start_ms.saturating_sub(clip.start_ms);
+    let local_e = d.end_ms.saturating_sub(clip.start_ms);
+    let (ve, spans) = super::model::slice_flashback_spans(clip, local_s, local_e, d.duration_ms);
+    next.visual_effect = ve;
+    next.flashback_spans = spans;
+    if local_s > 0 {
+        next.transition = None;
+        next.transition_duration_ms = None;
+    }
     Ok(next)
 }
 
@@ -417,6 +426,23 @@ fn build_track<'a>(
     {
         return Err(invalid("精剪结果的边界、空隙或总时长不一致"));
     }
+    for i in 1..result.len() {
+        let prev_ends_fb = super::model::clip_ends_in_flashback(&result[i - 1]);
+        let curr_starts_fb = super::model::clip_starts_in_flashback(&result[i]);
+        let min_dur = result[i - 1].duration_ms.min(result[i].duration_ms);
+        if prev_ends_fb && curr_starts_fb {
+            if result[i].transition.as_deref() == Some("fadewhite") {
+                result[i].transition = None;
+                result[i].transition_duration_ms = None;
+            }
+        } else if !prev_ends_fb && curr_starts_fb && min_dur >= 1200 {
+            result[i].transition = Some("fadewhite".to_string());
+            result[i].transition_duration_ms = Some(300);
+        } else if prev_ends_fb && !curr_starts_fb && min_dur >= 1200 {
+            result[i].transition = Some("fadewhite".to_string());
+            result[i].transition_duration_ms = Some(200);
+        }
+    }
     Ok((result, clock))
 }
 
@@ -445,16 +471,23 @@ pub(super) fn audit_clock(
 }
 
 /// 让避让检测和真实写入共用变速曲线、删除区间及轨道空隙的映射。
-pub(super) fn plan_intros(
+pub(super) fn plan_intros_and_scenes(
     p: &ProjectFile,
     plan: &SmartPlan,
     strategy: &super::speed_policy::SpeedStrategy,
     sightings: Vec<super::intro_faces::Sighting>,
     tools: &super::ffmpeg::FfmpegTools,
-) -> Result<(Vec<super::cast_intro::Intro>, Vec<String>), EditorError> {
+) -> Result<
+    (
+        Vec<super::cast_intro::Intro>,
+        Vec<super::cast_intro::SceneCard>,
+        Vec<String>,
+    ),
+    EditorError,
+> {
     let kept = join_unchanged(plan)?;
     let (track, clock) = build_track(p, plan, &kept)?;
-    Ok(super::cast_intro::plan(
+    let (intros, notes) = super::cast_intro::plan(
         p,
         plan,
         strategy,
@@ -462,7 +495,17 @@ pub(super) fn plan_intros(
         |t| clock.at(t),
         sightings,
         tools,
-    ))
+    );
+    let scene_cards = super::cast_intro::plan_scene_cards(
+        p,
+        plan,
+        strategy,
+        &track,
+        |t| clock.at(t),
+        &intros,
+        tools,
+    );
+    Ok((intros, scene_cards, notes))
 }
 
 pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>, EditorError> {
@@ -472,12 +515,15 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
     validate_removals(project, plan)?;
     let kept = join_unchanged(plan)?;
     let (track, clock) = build_track(project, plan, &kept)?;
-    // 只有登场卡/自动字幕时不重写原片段的属性，也不丢失分析、节拍或手工设置。
-    if (!plan.intro_cards.is_empty() || !plan.auto_subtitles.is_empty())
+    // 只有登场卡/场景卡/自动字幕时不重写原片段的属性，也不丢失分析、节拍或手工设置。
+    if (!plan.intro_cards.is_empty()
+        || !plan.scene_cards.is_empty()
+        || !plan.auto_subtitles.is_empty())
         && plan.removals.is_empty()
         && plan.decisions.iter().all(|d| d.points.is_empty())
     {
         super::cast_intro::append(project, plan, |t| clock.at(t))?;
+        super::cast_intro::append_scene_cards(project, plan, |t| clock.at(t))?;
         if project.subtitles.is_empty() && !plan.auto_subtitles.is_empty() {
             project.subtitles = plan.auto_subtitles.clone();
             project.packaging.subtitle_enabled = true;
@@ -651,6 +697,7 @@ pub fn apply(project: &mut ProjectFile, plan: &SmartPlan) -> Result<Vec<String>,
         item.start_ms < item.end_ms
     });
     super::cast_intro::append(project, plan, |t| clock.at(t))?;
+    super::cast_intro::append_scene_cards(project, plan, |t| clock.at(t))?;
     project.markers.retain_mut(|marker| {
         if plan
             .removals
@@ -779,6 +826,7 @@ mod tests {
             end_ms,
             text: "对白".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         }
     }
@@ -1272,5 +1320,56 @@ mod tests {
         assert_eq!(sp.cues.len(), 1);
         assert_eq!((sp.cues[0].start_ms, sp.cues[0].end_ms), (0, 6000));
         assert_eq!(sp.source_key, super::super::model::compute_score_source_key(&p));
+    }
+
+    #[test]
+    fn flashback_split_dedupes_interior_fadewhite_and_adds_exit_fadewhite() {
+        use super::super::model::FlashbackSpan;
+
+        // 1. Full flashback clip with head fadewhite split into 2 pieces -> only first piece keeps fadewhite
+        let mut p1 = init_project_from_media_list(None, vec![asset("fb_full")]).unwrap();
+        p1.tracks[0].clips[0].duration_ms = 4000;
+        p1.tracks[0].clips[0].transition = Some("fadewhite".into());
+        p1.tracks[0].clips[0].transition_duration_ms = Some(300);
+        p1.tracks[0].clips[0].visual_effect = Some("flashback".into());
+        let plan1 = SmartPlan {
+            before_ms: 4000,
+            duration_ms: 4000,
+            decisions: vec![
+                clip("clip_1", 0, 2000),
+                clip("clip_1", 2000, 4000),
+            ],
+            ..Default::default()
+        };
+        let (res1, _) = build_track(&p1, &plan1, &plan1.decisions).unwrap();
+        assert_eq!(res1.len(), 2);
+        assert_eq!(res1[0].transition.as_deref(), Some("fadewhite"));
+        assert_eq!(res1[1].transition, None);
+
+        // 2. Mixed clip [0..2000 flashback, 2000..4000 present] split at 2000 -> exit fadewhite 200ms on present piece
+        let mut p2 = init_project_from_media_list(None, vec![asset("fb_mix")]).unwrap();
+        p2.tracks[0].clips[0].duration_ms = 4000;
+        p2.tracks[0].clips[0].visual_effect = Some("flashback".into());
+        p2.tracks[0].clips[0].flashback_spans = Some(vec![FlashbackSpan {
+            start_ms: 0,
+            end_ms: 2000,
+            flash_in_ms: 300,
+            flash_out_ms: 0,
+        }]);
+        let plan2 = SmartPlan {
+            before_ms: 4000,
+            duration_ms: 4000,
+            decisions: vec![
+                clip("clip_1", 0, 2000),
+                clip("clip_1", 2000, 4000),
+            ],
+            ..Default::default()
+        };
+        let (res2, _) = build_track(&p2, &plan2, &plan2.decisions).unwrap();
+        assert_eq!(res2.len(), 2);
+        assert_eq!(res2[0].visual_effect.as_deref(), Some("flashback"));
+        assert_eq!(res2[1].visual_effect, None);
+        assert_eq!(res2[1].transition.as_deref(), Some("fadewhite"));
+        assert_eq!(res2[1].transition_duration_ms, Some(200));
     }
 }

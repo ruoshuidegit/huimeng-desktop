@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Opinion {
     pub index: usize,
     pub emotion: String,
@@ -22,14 +21,12 @@ pub struct Opinion {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct AggressiveRemoveShot {
     pub index: usize,
     pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Review {
     pub story: String,
     pub shots: Vec<Opinion>,
@@ -263,7 +260,48 @@ pub fn analyze(
             .tempdir()
             .map_err(local_error)?;
         let video = encode_proxy(tools, project, temp.path(), start, end)?;
-        let shots:Vec<_>=(first..stop).map(|n|json!({"index":n,"start_ms":windows[n].0,"end_ms":windows[n].1,"protected":protected[n],"motion":motions[n]})).collect();
+        let v1_clips = project
+            .primary_video_track()
+            .map(|t| t.clips.as_slice())
+            .unwrap_or(&[]);
+        let shots: Vec<_> = (first..stop)
+            .map(|n| {
+                let (s_ms, e_ms) = windows[n];
+                let mut obj = json!({
+                    "index": n,
+                    "start_ms": s_ms,
+                    "end_ms": e_ms,
+                    "protected": protected[n],
+                    "motion": motions[n]
+                });
+                if let Some(cr) = v1_clips
+                    .iter()
+                    .find(|c| c.start_ms < e_ms && s_ms < c.end_ms())
+                    .and_then(|c| c.cloud_ref.as_ref())
+                {
+                    if !cr.characters.is_empty() {
+                        obj["characters"] = json!(cr.characters);
+                    }
+                    if !cr.speakers.is_empty() {
+                        obj["speakers"] = json!(cr.speakers);
+                    }
+                    if let Some(ref loc) = cr.scene_location {
+                        if !loc.trim().is_empty() {
+                            obj["scene_location"] = json!(loc);
+                        }
+                    }
+                    if let Some(ref tod) = cr.scene_time_of_day {
+                        if !tod.trim().is_empty() {
+                            obj["scene_time_of_day"] = json!(tod);
+                        }
+                    }
+                    if !cr.shot_framings.is_empty() {
+                        obj["framing"] = json!(cr.shot_framings);
+                    }
+                }
+                obj
+            })
+            .collect();
         let findings: Vec<_> = project
             .findings
             .iter()
@@ -278,11 +316,12 @@ pub fn analyze(
             .iter()
             .filter(|s| s.end_ms > start && s.start_ms < end)
             .map(|s| {
-                json!([
-                    s.start_ms,
-                    s.end_ms,
-                    s.text.chars().take(300).collect::<String>()
-                ])
+                let text: String = s.text.chars().take(300).collect();
+                if let Some(spk) = s.speaker.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+                    json!([s.start_ms, s.end_ms, text, spk])
+                } else {
+                    json!([s.start_ms, s.end_ms, text])
+                }
             })
             .collect();
         let continuation: String = review
@@ -323,11 +362,146 @@ pub fn analyze(
                 .collect::<Vec<_>>());
         }
         let mut part: Review = if super::cloud::has_desktop_device_session() || cfg!(feature = "commercial-gui") {
+            use base64::engine::general_purpose::STANDARD;
+            use base64::Engine;
+
+            // 1. 收集本段涉及的未落牌角色定妆参考图（最多 6 张，缩放至 256px JPEG）
+            let norm_k = |s: &str| -> String {
+                s.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .flat_map(char::to_lowercase)
+                    .collect()
+            };
+            let mut batch_char_keys: HashSet<String> = HashSet::new();
+            for n in first..stop {
+                let (s_ms, e_ms) = windows[n];
+                if let Some(cr) = v1_clips
+                    .iter()
+                    .find(|c| c.start_ms < e_ms && s_ms < c.end_ms())
+                    .and_then(|c| c.cloud_ref.as_ref())
+                {
+                    for ch in cr.characters.iter().chain(cr.speakers.iter()) {
+                        batch_char_keys.insert(norm_k(ch));
+                    }
+                }
+            }
+            for s in project.subtitles.iter().filter(|s| s.end_ms > start && s.start_ms < end) {
+                if let Some(spk) = s.speaker.as_deref() {
+                    batch_char_keys.insert(norm_k(spk));
+                }
+            }
+            let mut prioritized_names: Vec<&String> = names
+                .iter()
+                .filter(|n| batch_char_keys.contains(&norm_k(n)))
+                .collect();
+            for n in names {
+                if !prioritized_names.iter().any(|p| *p == n) {
+                    prioritized_names.push(n);
+                }
+            }
+            let mut cast_reference_images: Vec<Value> = Vec::new();
+            for cname in prioritized_names {
+                if cast_reference_images.len() >= 6 {
+                    break;
+                }
+                let ck = norm_k(cname);
+                let Some(portrait_path) = project
+                    .cloud_characters
+                    .iter()
+                    .find(|c| norm_k(&c.name) == ck)
+                    .and_then(|c| c.portrait_path.as_deref())
+                    .map(Path::new)
+                    .filter(|p| p.is_file())
+                else {
+                    continue;
+                };
+                let ref_file = temp.path().join(format!("cast-ref-{}.jpg", cast_reference_images.len()));
+                let ok = make_command(&tools.ffmpeg_bin)
+                    .args(["-nostdin", "-v", "error", "-y", "-i"])
+                    .arg(portrait_path)
+                    .args(["-frames:v", "1", "-q:v", "6", "-vf", "scale=256:-2"])
+                    .arg(&ref_file)
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    if let Ok(bytes) = fs::read(&ref_file) {
+                        if !bytes.is_empty() && bytes.len() <= 150_000 {
+                            cast_reference_images.push(json!({
+                                "name": cname,
+                                "image_b64": format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)),
+                            }));
+                        }
+                    }
+                }
+            }
+
+            // 2. 按镜头中心采样代表帧（优先覆盖含未落牌人物的镜头，总图数严格 <= 16）
+            let frame_budget = 16usize
+                .saturating_sub(cast_reference_images.len())
+                .max(6)
+                .min(stop - first);
+            let mut selected_indices: Vec<usize> = if stop - first <= frame_budget {
+                (first..stop).collect()
+            } else {
+                let mut picked = Vec::with_capacity(frame_budget);
+                let mut picked_set = HashSet::new();
+                // 优先选包含未落牌角色或对白的镜头
+                for n in first..stop {
+                    if picked.len() >= frame_budget {
+                        break;
+                    }
+                    let (s_ms, e_ms) = windows[n];
+                    let has_cast = v1_clips
+                        .iter()
+                        .find(|c| c.start_ms < e_ms && s_ms < c.end_ms())
+                        .and_then(|c| c.cloud_ref.as_ref())
+                        .is_some_and(|cr| {
+                            cr.characters
+                                .iter()
+                                .chain(cr.speakers.iter())
+                                .any(|ch| names.iter().any(|nm| norm_k(nm) == norm_k(ch)))
+                        })
+                        || project.subtitles.iter().any(|s| {
+                            s.end_ms > s_ms
+                                && s.start_ms < e_ms
+                                && s.speaker
+                                    .as_deref()
+                                    .is_some_and(|spk| names.iter().any(|nm| norm_k(nm) == norm_k(spk)))
+                        });
+                    if has_cast && picked_set.insert(n) {
+                        picked.push(n);
+                    }
+                }
+                // 剩余名额均匀补齐
+                let total_shots = stop - first;
+                for k in 0..frame_budget {
+                    if picked.len() >= frame_budget {
+                        break;
+                    }
+                    let idx = first + (k * total_shots) / frame_budget;
+                    if picked_set.insert(idx) {
+                        picked.push(idx);
+                    }
+                }
+                for n in first..stop {
+                    if picked.len() >= frame_budget {
+                        break;
+                    }
+                    if picked_set.insert(n) {
+                        picked.push(n);
+                    }
+                }
+                picked.sort_unstable();
+                picked
+            };
+            selected_indices.sort_unstable();
             let mut frames_b64 = Vec::new();
-            let sample_count = (stop - first).min(8);
-            for k in 0..sample_count {
-                let dur_s = ((end - start).max(1) as f64) / 1000.0;
-                let ts_s = (k as f64 + 0.5) * dur_s / (sample_count as f64);
+            let mut frame_shots = Vec::new();
+            for (k, shot_idx) in selected_indices.into_iter().enumerate() {
+                let (s_ms, e_ms) = windows[shot_idx];
+                let mid_ms = s_ms.saturating_add(e_ms.saturating_sub(s_ms) / 2);
+                let rel_s = (mid_ms.saturating_sub(start) as f64) / 1000.0;
                 let frame_file = temp.path().join(format!("rep-{k}.jpg"));
                 let ok = make_command(&tools.ffmpeg_bin)
                     .args([
@@ -335,27 +509,32 @@ pub fn analyze(
                         "-v",
                         "error",
                         "-ss",
-                        &format!("{ts_s:.3}"),
+                        &format!("{rel_s:.3}"),
                         "-i",
                     ])
                     .arg(&video)
-                    .args(["-frames:v", "1", "-q:v", "6", "-vf", "scale=384:-2"])
+                    .args(["-frames:v", "1", "-q:v", "5", "-vf", "scale=480:-2"])
                     .arg(&frame_file)
                     .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success());
                 if ok {
                     if let Ok(bytes) = fs::read(&frame_file) {
-                        if bytes.len() <= 500_000 {
-                            use base64::engine::general_purpose::STANDARD;
-                            use base64::Engine;
+                        if !bytes.is_empty() && bytes.len() <= 500_000 {
                             frames_b64.push(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)));
+                            frame_shots.push(json!({"shot_index": shot_idx, "at_ms": mid_ms}));
                         }
                     }
                 }
             }
             let mut body = facts.clone();
             body["frames_b64"] = json!(frames_b64);
+            if !frame_shots.is_empty() {
+                body["frame_shots"] = json!(frame_shots);
+            }
+            if !cast_reference_images.is_empty() {
+                body["cast_reference_images"] = json!(cast_reference_images);
+            }
             body["client_request_id"] = json!(uuid::Uuid::new_v4().simple().to_string());
             let resp = super::cloud::cloud_signed_post_json_sync(
                 "/api/v1/desktop/editor/smart-polish/analyze",
@@ -386,8 +565,10 @@ pub fn analyze(
             if resp.status >= 400 {
                 return Err(failure("云端智能精剪服务暂时不可用，请稍后重试"));
             }
-            serde_json::from_str(&resp.body)
-                .map_err(|_| failure("云端精剪返回格式异常，请重试"))?
+            serde_json::from_str(&resp.body).map_err(|err| {
+                eprintln!("[editor] 云端精剪响应反序列化失败：{err}");
+                failure("云端精剪返回格式异常，请重试")
+            })?
         } else {
             // 本机开放模式仅携带通用公开指令，不含云端导演增强策略。
             let intro_note = if names.is_empty() { "" } else { "可选返回 cast 中人物首次清晰露脸候选。" };
@@ -456,7 +637,7 @@ pub fn analyze(
             };
             if !(first..stop).contains(&sight.index)
                 || !names.contains(&sight.name)
-                || !sight.usable()
+                || !sight.usable_for(project.width, project.height)
             {
                 continue;
             }
@@ -480,4 +661,43 @@ pub fn analyze(
         first = stop;
     }
     Ok(review)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_review_ignores_future_unknown_fields() {
+        let raw = json!({
+            "story": "主角推门入室，节奏渐紧",
+            "future_review_meta": { "v": 2 },
+            "shots": [
+                {
+                    "index": 0,
+                    "emotion": "紧张",
+                    "action": "推门",
+                    "preserve_pause": false,
+                    "preset": "natural",
+                    "reason": "保留入场动作",
+                    "action_ms": 500,
+                    "future_shot_flag": true
+                }
+            ],
+            "remove": [],
+            "aggressive_remove_shots": [
+                {
+                    "index": 1,
+                    "reason": "空镜重复",
+                    "future_remove_score": 0.9
+                }
+            ],
+            "appearances": []
+        });
+        let review: Review = serde_json::from_value(raw).expect("should ignore unknown fields");
+        assert_eq!(review.shots.len(), 1);
+        assert_eq!(review.shots[0].index, 0);
+        assert_eq!(review.aggressive_remove_shots.len(), 1);
+        assert_eq!(review.aggressive_remove_shots[0].index, 1);
+    }
 }

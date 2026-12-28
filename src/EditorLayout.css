@@ -292,6 +292,7 @@
   color: var(--text-regular);
   font-size: 12px;
   text-align: left;
+  white-space: nowrap;
 }
 
 .hm-menu-item:hover:not(:disabled) {
@@ -310,6 +311,21 @@
 
 .hm-menu-item.is-danger {
   color: #f87171;
+}
+
+.hm-menu-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hm-context-menu[popover] {
+  margin: 0;
+  inset: auto;
+  background: var(--overlay-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
 }
 
 .hm-menu-sep {
@@ -419,6 +435,8 @@
   position: fixed;
   z-index: 4200;
   min-width: 176px;
+  width: max-content;
+  max-width: calc(100vw - 16px);
   padding: 5px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-color);

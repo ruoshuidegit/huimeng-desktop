@@ -456,8 +456,17 @@ pub fn audit_project_with_options(
                 silence_nodes += 1;
             }
             if raw_prof == "silence" && !has_bgm_here {
+                let is_intentional_pause = dir.is_some_and(|d| {
+                    let has_reason = d
+                        .silence_reason
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty() && r.trim() != "无需留白");
+                    d.preserve_pause
+                        && (matches!(d.silence_kind.as_deref(), Some("full_silence" | "no_bgm"))
+                            || has_reason)
+                });
                 let verdict = story_music::assess_silence_justification(sc, dir);
-                if verdict == story_music::SilenceVerdict::UnjustifiedMixExcuse {
+                if !is_intentional_pause && verdict == story_music::SilenceVerdict::UnjustifiedMixExcuse {
                     unjustified_silence_nodes.push(sc.title.clone());
                 }
             }
@@ -591,16 +600,18 @@ pub fn audit_project_with_options(
         && (silence_node_ratio >= silence_ratio_threshold
             || unjustified_silence_nodes.len() > max_unjustified_allowed)
     {
-        anomalies.push(MusicAuditAnomaly::err(
-            "EXCESSIVE_SILENCE_NODES",
-            format!(
-                "共 {} 个剧情节点中有 {} 个无配乐（占比 {:.0}%，含 {} 处无正当戏剧理由的静音节点）",
-                total_nodes,
-                silence_nodes,
-                silence_node_ratio * 100.0,
-                unjustified_silence_nodes.len()
-            ),
-        ));
+        let msg = format!(
+            "共 {} 个剧情节点中有 {} 个无配乐（占比 {:.0}%，含 {} 处无正当戏剧理由的静音节点）",
+            total_nodes,
+            silence_nodes,
+            silence_node_ratio * 100.0,
+            unjustified_silence_nodes.len()
+        );
+        if audible_coverage_ratio < target_min {
+            anomalies.push(MusicAuditAnomaly::err("EXCESSIVE_SILENCE_NODES", msg));
+        } else if !unjustified_silence_nodes.is_empty() {
+            anomalies.push(MusicAuditAnomaly::warn("EXCESSIVE_SILENCE_NODES", msg));
+        }
     }
 
     // 异常 3：多个强冲突场景连续没有情绪配乐（克制档位允许最多连续 2 处留白以换取重点突击）
@@ -830,6 +841,8 @@ mod tests {
             position: pos,
             cue_id: None,
             scene_position: None,
+            location: None,
+            time_of_day: None,
             direction: Some(SceneDirection {
                 beat: title.into(),
                 intent: title.into(),

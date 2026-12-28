@@ -60,7 +60,7 @@ export type SpeedStrategy = {
 
 export const initialSpeed: SpeedStrategy = {
   mode: "smart", genre: "auto", intensity: 50, preset: "natural",
-  auto_intros: false, protect_dialogue: true, protect_landscape_speed: true, protect_manual: true, interpolate: true,
+  auto_intros: true, protect_dialogue: true, protect_landscape_speed: true, protect_manual: true, interpolate: true,
   trim_aggressiveness: "conservative", exclude_clip_ids: [],
 };
 type Draft = ProjectFile["pending_drafts"][number];
@@ -84,6 +84,12 @@ interface SmartPlan {
     output_end_ms: number;
     evidence: string;
     confidence: number;
+  }[];
+  scene_cards?: {
+    item: OverlayItem;
+    output_start_ms: number;
+    output_end_ms: number;
+    reason: string;
   }[];
 }
 
@@ -450,6 +456,20 @@ export function SmartDraftDetail({
               ({ middle_left: "左侧", middle_right: "右侧", lower_left: "左下", lower_right: "右下",
                 upper_left: "左上", upper_right: "右上" } as Record<string,string>)[item.anchor]].filter(Boolean).join(" · ")}</small>
             <small>{evidence}</small>
+          </button>
+        ))}
+        <small>显示成片时间，点击可在剪前画面核对。</small>
+      </section>}
+      {!!plan.scene_cards?.length && <section className="hm-intro-review">
+        <strong>场景介绍卡 · {plan.scene_cards.length}</strong>
+        {plan.scene_cards.map(({item, output_start_ms, output_end_ms, reason}) => (
+          <button key={item.overlay_id} type="button" title={"在画面中预览 " + item.text}
+            onClick={() => seek(Math.round((item.start_ms + item.end_ms) / 2))}>
+            <span><b>{item.text}</b><time>{formatClock(output_start_ms)} – {formatClock(output_end_ms)}</time></span>
+            <small>{[item.design?.fields.time_label, item.design?.fields.subtitle,
+              ({ middle_left: "左侧", middle_right: "右侧", lower_left: "左下", lower_right: "右下",
+                upper_left: "左上", upper_right: "右上" } as Record<string,string>)[item.anchor]].filter(Boolean).join(" · ")}</small>
+            <small>{reason}</small>
           </button>
         ))}
         <small>显示成片时间，点击可在剪前画面核对。</small>

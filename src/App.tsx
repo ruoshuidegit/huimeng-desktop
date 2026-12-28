@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { initialLocale, messages } from "./i18n";
 import type { DesktopLocale } from "./i18n";
+import { hasSelectionContainingTarget, shouldAllowNativeContextMenu } from "./contextMenuModel";
 import "./App.css";
 
 type ProxySettings = {
@@ -38,6 +39,20 @@ function App() {
     document.documentElement.lang = locale;
     document.title = messages[locale].title;
   }, [locale]);
+
+  useEffect(() => {
+    const onDocumentContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const sel = hasSelectionContainingTarget(e.target);
+      if (!shouldAllowNativeContextMenu(e.target, sel.text, sel.containsTarget)) {
+        e.preventDefault();
+      }
+    };
+    document.addEventListener("contextmenu", onDocumentContextMenu);
+    return () => {
+      document.removeEventListener("contextmenu", onDocumentContextMenu);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;

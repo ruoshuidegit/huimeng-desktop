@@ -124,7 +124,8 @@ fn parse_tail(args: &[String]) -> Result<ParsedArgs, EditorError> {
             | "claude" | "apply" | "dry-run" | "duck"
             | "no-duck" | "mute-original" | "unmute-original" | "auto-import" | "no-subtitles"
             | "keep-a3"
-            | "replace-overlap" | "no-audio" | "no-vad" | "replace" | "no-backfill-bed" => {
+            | "replace-overlap" | "no-audio" | "no-vad" | "replace" | "no-backfill-bed"
+            | "purge-cloud-cache" => {
                 booleans.insert(key.to_string());
                 i += 1;
             }
@@ -312,7 +313,12 @@ fn run() -> Result<Option<Value>, EditorError> {
                 .map(|path| path.display().to_string())
                 .or_else(|| parsed.positionals.first().cloned())
                 .ok_or_else(|| EditorError::invalid_input("缺少 --project <HMPROJ>"))?;
-            dispatch_smart("project.delete", &json!({ "project_path": p }), proj_ref)?
+            let purge_cloud = parsed.booleans.contains("purge-cloud-cache");
+            dispatch_smart(
+                "project.delete",
+                &json!({ "project_path": p, "delete_cloud_cache": purge_cloud }),
+                proj_ref,
+            )?
         }
         ("project", "inspect") => dispatch_smart("project.inspect", &json!({}), proj_ref)?,
         ("tool", "list") => dispatch_smart("tool.list", &json!({}), None)?,

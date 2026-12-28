@@ -375,7 +375,7 @@ fn build_music_guardrails_clause(
     let rules = score_rules();
     let mut parts = Vec::new();
     let is_shock = rules.shock_profiles.iter().any(|p| p == profile_id);
-    if start_ms < rules.opening_restraint_ms && !is_shock && tension != "acute" {
+    if start_ms < rules.opening_restraint_ms && !is_shock && tension != "acute" && profile_id != "lively" {
         parts.push(rules.music_guardrails.opening_restraint.as_str());
     }
     if matches!(profile_id, "chase" | "ambush" | "reversal") {
@@ -4757,6 +4757,7 @@ mod tests {
             end_ms: 6_000,
             text: "你竟然敢背叛宗门！".into(),
             role: "dialogue".into(),
+            speaker: None,
             typo_hint: None,
         });
         proj.markers.push(TimelineMarker {
@@ -5071,6 +5072,8 @@ mod tests {
             position,
             cue_id: None,
             scene_position: None,
+            location: None,
+            time_of_day: None,
             direction: Some(SceneDirection {
                 beat: "测试节拍".into(),
                 intent: "测试意图".into(),
@@ -5145,7 +5148,12 @@ mod tests {
                         scene_position: sp,
                         position: i as i64,
                         sha256: None,
+                        ..Default::default()
                     }),
+                    transition: None,
+                    transition_duration_ms: None,
+                    visual_effect: None,
+                    flashback_spans: None,
                 })
                 .collect(),
         }];
@@ -5330,6 +5338,7 @@ mod tests {
                 start_ms: (i as u64) * 35_000, duration_ms: 35_000, source_in_ms: 0,
                 speed: 1.0, volume: 1.0, muted: false, locked: false,
                 fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
             })
             .collect();
         let mk_dir = |prof: &str, intensity: u8| super::super::script_context::SceneDirection {
@@ -5354,9 +5363,9 @@ mod tests {
             characters: vec!["沈追".into()],
             cast: vec![],
             scenes: vec![
-                super::super::script_context::ScriptScene { title: "2-1 开场戒备".into(), mood: "戒备".into(), position: 0, cue_id: None, scene_position: Some(0), direction: Some(mk_dir("vigilance", 60)) },
-                super::super::script_context::ScriptScene { title: "2-2 爆发".into(), mood: "反转".into(), position: 3300, cue_id: None, scene_position: Some(1), direction: Some(mk_dir("reversal", 90)) },
-                super::super::script_context::ScriptScene { title: "2-3 再戒备".into(), mood: "戒备".into(), position: 6600, cue_id: None, scene_position: Some(2), direction: Some(mk_dir("vigilance", 60)) },
+                super::super::script_context::ScriptScene { title: "2-1 开场戒备".into(), mood: "戒备".into(), position: 0, cue_id: None, scene_position: Some(0), location: None, time_of_day: None, direction: Some(mk_dir("vigilance", 60)) },
+                super::super::script_context::ScriptScene { title: "2-2 爆发".into(), mood: "反转".into(), position: 3300, cue_id: None, scene_position: Some(1), location: None, time_of_day: None, direction: Some(mk_dir("reversal", 90)) },
+                super::super::script_context::ScriptScene { title: "2-3 再戒备".into(), mood: "戒备".into(), position: 6600, cue_id: None, scene_position: Some(2), location: None, time_of_day: None, direction: Some(mk_dir("vigilance", 60)) },
             ],
         });
 
@@ -5399,6 +5408,7 @@ mod tests {
                 start_ms: (i as u64) * 30_000, duration_ms: 30_000, source_in_ms: 0,
                 speed: 1.0, volume: 1.0, muted: false, locked: false,
                 fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
             })
             .collect();
         let mk_dir = |prof: &str, intensity: u8| super::super::script_context::SceneDirection {
@@ -5423,9 +5433,9 @@ mod tests {
             characters: vec!["林川".into()],
             cast: vec![],
             scenes: vec![
-                super::super::script_context::ScriptScene { title: "1-1 调查".into(), mood: "悬疑".into(), position: 0, cue_id: None, scene_position: Some(0), direction: Some(mk_dir("suspense", 60)) },
-                super::super::script_context::ScriptScene { title: "1-2 高潮反转".into(), mood: "反转".into(), position: 3300, cue_id: None, scene_position: Some(1), direction: Some(mk_dir("reversal", 90)) },
-                super::super::script_context::ScriptScene { title: "1-3 再调查".into(), mood: "悬疑".into(), position: 6600, cue_id: None, scene_position: Some(2), direction: Some(mk_dir("suspense", 60)) },
+                super::super::script_context::ScriptScene { title: "1-1 调查".into(), mood: "悬疑".into(), position: 0, cue_id: None, scene_position: Some(0), location: None, time_of_day: None, direction: Some(mk_dir("suspense", 60)) },
+                super::super::script_context::ScriptScene { title: "1-2 高潮反转".into(), mood: "反转".into(), position: 3300, cue_id: None, scene_position: Some(1), location: None, time_of_day: None, direction: Some(mk_dir("reversal", 90)) },
+                super::super::script_context::ScriptScene { title: "1-3 再调查".into(), mood: "悬疑".into(), position: 6600, cue_id: None, scene_position: Some(2), location: None, time_of_day: None, direction: Some(mk_dir("suspense", 60)) },
             ],
         });
         let cfg = ScoringConfig::default();
@@ -5475,11 +5485,13 @@ mod tests {
                 clip_id: "c0".into(), media_id: "m1".into(), label: "第1场".into(),
                 start_ms: 0, duration_ms: 25_000, source_in_ms: 0, speed: 1.0, volume: 1.0,
                 muted: false, locked: false, fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
             },
             TrackClip {
                 clip_id: "c1".into(), media_id: "m1".into(), label: "第2场".into(),
                 start_ms: 25_000, duration_ms: 25_000, source_in_ms: 0, speed: 1.0, volume: 1.0,
                 muted: false, locked: false, fade_in_ms: 0, fade_out_ms: 0, flip_horizontal: false, rotation: 0, cloud_ref: None,
+                transition: None, transition_duration_ms: None, visual_effect: None, flashback_spans: None,
             },
         ];
         let cfg = ScoringConfig::default();
@@ -5869,6 +5881,8 @@ mod tests {
                     position: 0,
                     scene_position: None,
                     cue_id: None,
+                    location: None,
+                    time_of_day: None,
                     title: "日常对话".into(),
                     mood: "日常".into(),
                     direction: Some(crate::editor_core::script_context::SceneDirection {
@@ -5887,6 +5901,8 @@ mod tests {
                     position: 3333,
                     scene_position: None,
                     cue_id: None,
+                    location: None,
+                    time_of_day: None,
                     title: "突发遇袭".into(),
                     mood: "突袭".into(),
                     direction: Some(crate::editor_core::script_context::SceneDirection {
@@ -5905,6 +5921,8 @@ mod tests {
                     position: 8444,
                     scene_position: None,
                     cue_id: None,
+                    location: None,
+                    time_of_day: None,
                     title: "短留白".into(),
                     mood: "留白".into(),
                     direction: Some(crate::editor_core::script_context::SceneDirection {
@@ -5923,6 +5941,8 @@ mod tests {
                     position: 9333,
                     scene_position: None,
                     cue_id: None,
+                    location: None,
+                    time_of_day: None,
                     title: "碎尾段".into(),
                     mood: "悬疑".into(),
                     direction: Some(crate::editor_core::script_context::SceneDirection {
