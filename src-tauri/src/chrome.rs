@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
-use tauri::webview::{PageLoadEvent, WebviewBuilder};
+use tauri::webview::WebviewBuilder;
 use tauri::window::WindowBuilder;
 use tauri::{
     LogicalPosition, LogicalSize, Manager, PhysicalSize, Rect, Webview, WebviewUrl, Window,
 };
 
 use crate::proxy::ProxySettings;
-use crate::{app_locale, handle_cloud_download_event, is_local_settings_url, proxy_error};
+use crate::{
+    app_locale, handle_cloud_download_event, handle_cloud_navigation, handle_cloud_new_window,
+    is_local_settings_url, proxy_error,
+};
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[path = "windows_menu_theme.rs"]
@@ -98,7 +101,7 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
             LogicalSize::new(bounds.width, bounds.chrome_height),
         )?;
 
-        let entry_url = crate::sso_bridge::cloud_entry_url();
+        let entry_url = crate::cloud_entry_url();
         let mut cloud_builder = WebviewBuilder::new(
             CLOUD_WEBVIEW,
             WebviewUrl::External(entry_url.parse().expect("valid cloud url")),
@@ -106,24 +109,18 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
         if let Some(url) = proxy_url {
             cloud_builder = cloud_builder.proxy_url(url);
         }
-        let page_load_app = app.clone();
+        let nav_app = app.clone();
+        let new_window_app = app.clone();
         let download_app = app.clone();
         let cloud = window.add_child(
             cloud_builder
-                .on_page_load(move |_webview, payload| {
-                    if matches!(payload.event(), PageLoadEvent::Finished) {
-                        let handle = page_load_app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            crate::sso_bridge::reconcile_now(handle).await;
-                        });
-                    }
-                })
+                .on_navigation(move |url| handle_cloud_navigation(&nav_app, url))
+                .on_new_window(move |url, _features| handle_cloud_new_window(&new_window_app, &url))
                 .on_download(move |_webview, event| handle_cloud_download_event(&download_app, event)),
             LogicalPosition::new(0.0, bounds.chrome_height),
             LogicalSize::new(bounds.width, bounds.cloud_height),
         )?;
         let resize_window = window.clone();
-        let focus_app = app.clone();
         window.on_window_event(move |event| {
             let result = match event {
                 tauri::WindowEvent::Resized(size) => resize_window
@@ -134,13 +131,6 @@ pub fn build_window(app: &tauri::AppHandle, settings: &ProxySettings) -> Result<
                     new_inner_size,
                     ..
                 } => update_layout(&resize_window, *new_inner_size, *scale_factor),
-                tauri::WindowEvent::Focused(true) => {
-                    let handle = focus_app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::sso_bridge::reconcile_now(handle).await;
-                    });
-                    Ok(())
-                }
                 _ => Ok(()),
             };
             if let Err(error) = result {
@@ -258,9 +248,7 @@ pub async fn desktop_window_action(webview: Webview, action: WindowAction) -> Re
         WindowAction::OpenEditor => {
             let handle = window.app_handle().clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(err) = crate::show_local_editor(&handle) {
-                    eprintln!("[editor] 从标题栏打开本地自动剪辑失败：{err}");
-                }
+                crate::open_huimeng_editor(&handle);
             });
             Ok(())
         }

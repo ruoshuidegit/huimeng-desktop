@@ -55,7 +55,7 @@ pub fn build(app: &tauri::AppHandle, locale: DesktopLocale) -> tauri::Result<Men
     let open_editor = MenuItem::with_id(
         app,
         "local-editor",
-        text("本地自动剪辑…", "Local Auto Editor…"),
+        text("打开慧梦剪辑…", "Open Huimeng Editor…"),
         true,
         Some("CmdOrCtrl+Shift+E"),
     )?;
@@ -85,10 +85,7 @@ pub fn build(app: &tauri::AppHandle, locale: DesktopLocale) -> tauri::Result<Men
         text("编辑", "Edit"),
         true,
         &[
-            // macOS 的标准“撤销”优先派发给 WKWebView 的文本栈，时间轴收不到 ⌘Z。
-            #[cfg(all(target_os = "macos", feature = "editor-only"))]
-            &MenuItem::with_id(app, "editor-undo", text("撤销", "Undo"), true, Some("CmdOrCtrl+Z"))?,
-            #[cfg(not(all(target_os = "macos", feature = "editor-only")))]
+            // 轻量壳已拆分独立剪辑端，保留原生撤销动作。
             &PredefinedMenuItem::undo(app, Some(text("撤销", "Undo")))?,
             &PredefinedMenuItem::redo(app, Some(text("重做", "Redo")))?,
             &PredefinedMenuItem::separator(app)?,
@@ -144,13 +141,13 @@ pub fn build(app: &tauri::AppHandle, locale: DesktopLocale) -> tauri::Result<Men
     let editor_top_item = MenuItem::with_id(
         app,
         "local-editor",
-        text("打开本地自动剪辑…", "Open Local Auto Editor…"),
+        text("打开慧梦剪辑…", "Open Huimeng Editor…"),
         true,
         None::<&str>,
     )?;
     menu.append(&Submenu::with_items(
         app,
-        text("本地剪辑", "Local Editor"),
+        text("慧梦剪辑", "Huimeng Editor"),
         true,
         &[&editor_top_item],
     )?)?;

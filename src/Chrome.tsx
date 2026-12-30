@@ -26,7 +26,7 @@ const labels = {
   "zh-CN": {
     brand: "慧梦",
     workspace: "创作工作台",
-    localEditor: "本地剪辑",
+    localEditor: "慧梦剪辑",
     menu: "应用菜单",
     minimize: "最小化",
     maximize: "最大化",
@@ -38,7 +38,7 @@ const labels = {
   en: {
     brand: "Huimeng",
     workspace: "Creative workspace",
-    localEditor: "Local Editor",
+    localEditor: "Huimeng Editor",
     menu: "App menu",
     minimize: "Minimize",
     maximize: "Maximize",

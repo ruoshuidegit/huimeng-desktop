@@ -1,10 +1,7 @@
-[workspace]
-members = ["crates/hm-security-core"]
-
 [package]
 name = "huimeng-desktop"
-version = "0.4.6"
-description = "Huimeng desktop shell for the TapxFlow cloud platform"
+version = "0.5.0"
+description = "Huimeng lightweight desktop shell for the TapxFlow cloud platform"
 authors = ["ruoshui"]
 edition = "2021"
 default-run = "huimeng-desktop"
@@ -22,27 +19,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "huimeng-desktop"
 path = "src/main.rs"
 
-[[bin]]
-name = "hm-edit"
-path = "src/bin/hm_edit.rs"
-required-features = ["cli-pro"]
-
-[features]
-default = ["cli-pro"]
-editor-only = []
-commercial-gui = ["hm-security-core/commercial-gui"]
-cli-pro = []
-
 [build-dependencies]
-cc = "1"
 tauri-build = { version = "2", features = [] }
-ring = "0.17"
-hm-security-core = { path = "crates/hm-security-core" }
-flate2 = "1"
-sha2 = "0.10"
-hex = "0.4"
-base64 = "0.22"
-serde_json = "1"
 
 [dependencies]
 tauri = { version = "2", features = ["macos-proxy", "unstable"] }
@@ -51,45 +29,25 @@ tauri-plugin-dialog = "2"
 rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
 tauri-plugin-updater = "~2.12.0"
 serde = { version = "1", features = ["derive"] }
-# 变速曲线和浮点参数重新加载后须保持同一渲染指纹。
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = "1"
 # 为更新检查和安装包下载启用与 WebView 一致的 SOCKS5 支持。
 reqwest = { version = "0.13", default-features = false, features = ["socks", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rustls-platform-verifier = "0.7"
 rustls-pki-types = "1"
-ring = "0.17"
-hm-security-core = { path = "crates/hm-security-core" }
-flate2 = "1"
-zeroize = "1"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
-regex = "1"
-sha2 = "0.10"
-hex = "0.4"
-dunce = "1"
 dirs = "6"
 url = "2"
-chrono = { version = "0.4", features = ["clock"] }
-png = "0.17"
-base64 = "0.22"
-ab_glyph = "0.2"
-webrtc-vad = "0.4.0"
-tract-onnx = "0.23.12"
-rustfft = "6.4"
-uuid = { version = "1", features = ["v4"] }
-
-tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBox", "NSColor", "NSGraphics", "NSLayoutAnchor", "NSLayoutConstraint", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSUserDefaults", "NSLocale"] }
 
-
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
-codegen-units = 1
-lto = "fat"
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

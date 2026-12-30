@@ -1,23 +1,19 @@
 {
   "name": "huimeng-desktop",
   "private": true,
-  "version": "0.4.6",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "build:editor": "tauri build --config src-tauri/tauri.editor.conf.json --features editor-only --bundles app",
-    "build:commercial": "tauri build --features commercial-gui -- --no-default-features",
     "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
-    "fflate": "0.8.2",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "react-resizable-panels": "^4.28.1"
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
